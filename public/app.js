@@ -87,11 +87,7 @@ const els = {
   toast: document.getElementById("toast"),
 };
 
-// ---------------- Theme Toggle (Modern Web Guidance) ----------------
-function getSystemScheme() {
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-}
-
+// ---------------- Theme Toggle (B3IQ Light Zinc default + Dark Zinc toggle) ----------------
 function getStoredScheme() {
   try {
     const v = localStorage.getItem("color-scheme");
@@ -102,29 +98,23 @@ function getStoredScheme() {
 }
 
 function applySchemeMeta(scheme) {
+  const theme = scheme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
-    meta.setAttribute("content", scheme ?? "dark light");
+    meta.setAttribute("content", theme);
   }
 }
 
 function toggleColorScheme() {
-  const stored = getStoredScheme();
-  const sys = getSystemScheme();
-  const rendered = stored ?? sys;
+  const rendered = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
   const target = rendered === "dark" ? "light" : "dark";
-
   try {
-    if (target === sys) {
-      localStorage.removeItem("color-scheme");
-      applySchemeMeta(null);
-    } else {
-      localStorage.setItem("color-scheme", target);
-      applySchemeMeta(target);
-    }
+    localStorage.setItem("color-scheme", target);
   } catch {
-    applySchemeMeta(target);
+    // ignore storage errors
   }
+  applySchemeMeta(target);
 }
 
 window.addEventListener("storage", (event) => {
@@ -1124,7 +1114,7 @@ function renderStrategyChart(rows) {
             </span>
           </div>
           <svg class="chart-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(row.strategy_label)} win rate ${winPct} percent">
-            <rect x="0" y="0" width="100" height="6" rx="2" fill="var(--bg-elevated)" />
+            <rect x="0" y="0" width="100" height="6" rx="2" fill="var(--app-tbg)" />
             <rect x="0" y="0" width="${passPct}" height="6" rx="2" fill="var(--status-pass)" opacity="0.35" />
             <rect x="0" y="0" width="${winPct}" height="6" rx="2" fill="var(--b3-blue)" />
           </svg>

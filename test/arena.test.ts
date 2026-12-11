@@ -374,9 +374,14 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers.get("cache-control"), "private, no-cache");
     const html = await htmlRes.text();
+    assert.match(html, /href="\.\/b3iq-ui\.css"/);
     assert.match(html, /href="\.\/styles\.css"/);
     assert.match(html, /src="\.\/app\.js"/);
     assert.doesNotMatch(html, /href="\/styles\.css"/);
+
+    const kitCssRes = await app.request("/b3iq-ui.css");
+    assert.equal(kitCssRes.status, 200);
+    assert.match(kitCssRes.headers.get("content-type") ?? "", /text\/css/);
 
     const cssRes = await app.request("/styles.css");
     assert.equal(cssRes.status, 200);
