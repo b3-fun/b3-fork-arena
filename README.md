@@ -45,6 +45,20 @@
 
 ---
 
+## B3IQ vs. DIY Stack
+
+![B3IQ vs. DIY Stack — Fork Arena](./assets/stack-comparison.svg)
+
+| Stack | Vendors | External Keys | Solo (100/mo) | Team (1,000/mo · 4 devs) | Scale (10,000/mo · 5 devs) |
+| :--- | :---: | :---: | ---: | ---: | ---: |
+| **B3IQ Platform** (`512 MiB` service · `b3iq.yaml`) | **1** | **0** | `$5.93` | **`$9.18`** | **`$41.76`** |
+| **Vercel** + Turso + OpenRouter | 3 | 2 | `$0.25` | `$111.50` | `$154.00` |
+| **Railway** + E2B + OpenRouter | 3 | 2 | `$5.25` | `$174.72` | `$217.20` |
+
+<sub>Right-sized 512 MiB B3IQ service; Qwen 3.5 9B FP8 token parity across stacks; Dec 2026 list prices. Solo reflects hobby free tiers. Full methodology, raw latency JSON, and reproducible harnesses in [b3-fun/b3-platform-benchmarks](https://github.com/b3-fun/b3-platform-benchmarks).</sub>
+
+---
+
 ### Quickstart
 
 ```bash
