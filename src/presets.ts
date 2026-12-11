@@ -262,7 +262,7 @@ if __name__ == "__main__":
     difficulty: "Hard",
     language: "python",
     description:
-      "Naive exponential recursion blows past the 250ms budget on 3,000 jobs and mishandles touching intervals (end == start) and deterministic tie-breaking.",
+      "Naive exponential recursion blows past the 250 ms budget on 3,000 jobs and mishandles touching intervals (end == start) and deterministic tie-breaking.",
     bug_summary:
       "O(2^n) backtracking times out on large schedules, rejects touching endpoints, and skips job-ID reconstruction.",
     source_filename: "solution.py",

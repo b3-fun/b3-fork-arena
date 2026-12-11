@@ -455,8 +455,8 @@ export class ForkArenaEngine {
           text: forkSemaphore
             ? `Queued for rolling Firecracker COW fork from ${baseSandbox.id} (parallel inference active)`
             : forkMode === "parallel_create"
-              ? `Provisioned ${forkSbx.id} via parallel fallback in ${forkMs}ms`
-              : `Forked ${forkSbx.id} from ${baseSandbox.id} via COW in ${forkMs}ms`,
+              ? `Provisioned ${forkSbx.id} via parallel fallback in ${forkMs} ms`
+              : `Forked ${forkSbx.id} from ${baseSandbox.id} via COW in ${forkMs} ms`,
         });
         this.#db.updateLane(lane.id, {
           sandbox_id: lane.sandbox_id,
@@ -500,6 +500,9 @@ export class ForkArenaEngine {
               this.#activeSandboxes.add(ephemeralId);
               lane.sandbox_id = ephemeralId;
               this.#db.updateLane(lane.id, { sandbox_id: ephemeralId });
+              this.#db.updateRace(race.id, {
+                sandboxes_total: createdSandboxIds.length + waveTotalCount,
+              });
               if (forkMs === null) {
                 forkMs = forked.duration_ms;
                 forkTiming = forked.server_timing;
@@ -629,10 +632,20 @@ export class ForkArenaEngine {
       }
 
       const cleanupMs = roundMs(performance.now() - cleanupStart);
+      const observedIds = new Set<string>(createdSandboxIds);
+      for (const lane of race.lanes) {
+        if (lane.sandbox_id) observedIds.add(lane.sandbox_id);
+      }
+      const totalSandboxes = Math.max(createdSandboxIds.length + waveTotalCount, observedIds.size);
+      const rawCleaned = cleanedCount + waveCleanedCount;
+      const cleanedSandboxes =
+        rawCleaned >= createdSandboxIds.length + waveTotalCount
+          ? Math.max(rawCleaned, totalSandboxes)
+          : Math.min(rawCleaned, totalSandboxes);
       this.#db.updateRace(race.id, {
         cleanup_ms: cleanupMs,
-        sandboxes_total: createdSandboxIds.length + waveTotalCount,
-        sandboxes_cleaned: cleanedCount + waveCleanedCount,
+        sandboxes_total: totalSandboxes,
+        sandboxes_cleaned: cleanedSandboxes,
       });
 
       const finalRace = this.#db.getRace(race.id);
@@ -809,7 +822,7 @@ export class ForkArenaEngine {
 
         appendLog(
           "system",
-          `Model responded in ${completion.duration_ms}ms (+${diffRes.stats.additions} / -${diffRes.stats.deletions} lines). Writing ${runtime.sourceFilename}...`,
+          `Model responded in ${completion.duration_ms} ms (+${diffRes.stats.additions} / -${diffRes.stats.deletions} lines). Writing ${runtime.sourceFilename}...`,
         );
 
         updateStatus("testing");
@@ -853,8 +866,8 @@ export class ForkArenaEngine {
           appendLog(
             "verdict",
             won
-              ? `P1 WINNER · Passed on attempt ${attempt} in ${totalMs}ms (tests ${lastExecMs}ms)`
-              : `PASSED on attempt ${attempt} in ${totalMs}ms (tests ${lastExecMs}ms)`,
+              ? `P1 WINNER · Passed on attempt ${attempt} in ${totalMs} ms (tests ${lastExecMs} ms)`
+              : `PASSED on attempt ${attempt} in ${totalMs} ms (tests ${lastExecMs} ms)`,
           );
           updateStatus("passed");
           this.#emit(race.id, "lane.completed", { lane });
@@ -862,7 +875,7 @@ export class ForkArenaEngine {
         }
 
         const failSummary = execRes.timed_out
-          ? `Test execution timed out after ${this.#config.execTimeoutMs}ms`
+          ? `Test execution timed out after ${this.#config.execTimeoutMs} ms`
           : `Tests exited with code ${execRes.exit_code ?? "null"}`;
 
         if (attempt < MAX_ATTEMPTS) {

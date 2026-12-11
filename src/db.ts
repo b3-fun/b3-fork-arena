@@ -294,6 +294,26 @@ export class ArenaDB {
       .prepare("SELECT * FROM lanes WHERE race_id = ? ORDER BY lane_index ASC")
       .all(raceId) as Array<Record<string, unknown>>;
 
+    const lanes = laneRows.map(hydrateLane);
+    const status = String(row.status) as RaceStatus;
+    const baseSandboxId = row.base_sandbox_id === null ? null : String(row.base_sandbox_id);
+
+    // Reconcile historical races that only persisted the base VM count despite spawning per-lane forks.
+    const observedSandboxes = new Set<string>();
+    if (baseSandboxId) observedSandboxes.add(baseSandboxId);
+    for (const lane of lanes) {
+      if (lane.sandbox_id) observedSandboxes.add(lane.sandbox_id);
+    }
+    const minCompletedTotal = status === "completed" && lanes.length > 0 ? 1 + lanes.length : 0;
+    const rawTotal = Number(row.sandboxes_total);
+    const rawCleaned = Number(row.sandboxes_cleaned);
+    const isTerminal = status === "completed" || status === "failed";
+    const sandboxesTotal = Math.max(rawTotal, observedSandboxes.size, minCompletedTotal);
+    const sandboxesCleaned =
+      isTerminal && (rawTotal === 0 || rawCleaned >= rawTotal)
+        ? Math.max(rawCleaned, sandboxesTotal)
+        : Math.min(rawCleaned, sandboxesTotal);
+
     return {
       id: String(row.id),
       title: String(row.title),
@@ -303,8 +323,8 @@ export class ArenaDB {
       test_code: String(row.test_code),
       fork_count: Number(row.fork_count),
       model: String(row.model),
-      status: String(row.status) as RaceStatus,
-      base_sandbox_id: row.base_sandbox_id === null ? null : String(row.base_sandbox_id),
+      status,
+      base_sandbox_id: baseSandboxId,
       boot_ms: row.boot_ms === null ? null : Number(row.boot_ms),
       seed_ms: row.seed_ms === null ? null : Number(row.seed_ms),
       fork_ms: row.fork_ms === null ? null : Number(row.fork_ms),
@@ -312,8 +332,8 @@ export class ArenaDB {
       fork_timing: parseJsonArray<ServerTimingPhase>(row.fork_timing_json),
       fork_fallback_reason: row.fork_fallback_reason === null ? null : String(row.fork_fallback_reason),
       cleanup_ms: row.cleanup_ms === null ? null : Number(row.cleanup_ms),
-      sandboxes_total: Number(row.sandboxes_total),
-      sandboxes_cleaned: Number(row.sandboxes_cleaned),
+      sandboxes_total: sandboxesTotal,
+      sandboxes_cleaned: sandboxesCleaned,
       winner_lane_id: row.winner_lane_id === null ? null : String(row.winner_lane_id),
       winner_strategy: row.winner_strategy === null ? null : String(row.winner_strategy),
       winner_total_ms: row.winner_total_ms === null ? null : Number(row.winner_total_ms),
@@ -322,7 +342,7 @@ export class ArenaDB {
       demo_mode: Boolean(row.demo_mode),
       created_at: String(row.created_at),
       finished_at: row.finished_at === null ? null : String(row.finished_at),
-      lanes: laneRows.map(hydrateLane),
+      lanes,
     };
   }
 

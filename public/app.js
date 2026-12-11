@@ -10,6 +10,12 @@ const ICON_DIFF_12 =
 const ICON_COPY_12 =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
 
+const ICON_PASS_12 =
+  '<svg class="term-check-ico is-pass" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.25 6.3 4.75 8.8 9.75 3.5"/></svg>';
+
+const ICON_FAIL_12 =
+  '<svg class="term-check-ico is-fail" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>';
+
 const PRESET_SHORT_LABELS = {
   "token-bucket-race": "Token Bucket Race",
   "cron-next-tick": "Cron Next-Tick",
@@ -33,6 +39,7 @@ const state = {
   forkClientStartMs: null,
   timerRaf: null,
   demoMode: false,
+  rawLogLanes: new Set(),
 };
 
 const els = {
@@ -187,8 +194,42 @@ function formatMs(ms) {
   const num = Number(ms);
   if (num < 100) return `${num.toFixed(1)} ms`;
   if (num < 1000) return `${Math.round(num)} ms`;
-  if (num < 10_000) return `${(num / 1000).toFixed(2)}s`;
-  return `${(num / 1000).toFixed(1)}s`;
+  if (num < 10_000) return `${(num / 1000).toFixed(2)} s`;
+  return `${(num / 1000).toFixed(1)} s`;
+}
+
+function formatKpiMsHtml(ms, { decimalsUnder100 = false } = {}) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) {
+    return `--<span class="kpi-unit"> ms</span>`;
+  }
+  const num = Number(ms);
+  if (num >= 1000) {
+    const val = num < 10_000 ? (num / 1000).toFixed(2) : (num / 1000).toFixed(1);
+    return `${val}<span class="kpi-unit"> s</span>`;
+  }
+  const val = decimalsUnder100 && num < 100 ? num.toFixed(1) : String(Math.round(num));
+  return `${val}<span class="kpi-unit"> ms</span>`;
+}
+
+function resolveSandboxCounts(race) {
+  const observed = new Set();
+  if (race?.base_sandbox_id) observed.add(race.base_sandbox_id);
+  for (const lane of race?.lanes || []) {
+    if (lane.sandbox_id) observed.add(lane.sandbox_id);
+  }
+  const minCompletedTotal =
+    race?.status === "completed" && Array.isArray(race.lanes) && race.lanes.length > 0
+      ? 1 + race.lanes.length
+      : 0;
+  const rawTotal = Number(race?.sandboxes_total || 0);
+  const rawCleaned = Number(race?.sandboxes_cleaned || 0);
+  const total = Math.max(rawTotal, observed.size, minCompletedTotal);
+  const isTerminal = race?.status === "completed" || race?.status === "failed";
+  const cleaned =
+    isTerminal && (rawTotal === 0 || rawCleaned >= rawTotal)
+      ? Math.max(rawCleaned, total)
+      : Math.min(rawCleaned, total);
+  return { total, cleaned };
 }
 
 function formatShortSandbox(id) {
@@ -391,7 +432,7 @@ function renderIdleLanes() {
           <div class="lane-metric"><span class="lane-metric-k">Infer</span><span class="lane-metric-v">--</span></div>
           <div class="lane-metric"><span class="lane-metric-k">Tests</span><span class="lane-metric-v">--</span></div>
         </div>
-        <div class="lane-terminal"><span class="term-line term-system">${escapeHtml(s.summary)}</span></div>
+        <div class="lane-terminal"><div class="term-raw-list"><span class="term-line term-system">${escapeHtml(s.summary)}</span></div></div>
         <div class="lane-footer">
           <span class="mono-subtle">Ready</span>
           <div class="lane-actions">
@@ -424,12 +465,17 @@ function renderLanePill(lane) {
   return `<span class="b3-pill" data-tone="quiet">Queued</span>`;
 }
 
-function buildCompactTerminalHtml(lane) {
-  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
-  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
+function formatTestDisplayName(rawName) {
+  let clean = String(rawName || "").trim();
+  // Strip redundant unittest `test_` prefix while preserving meaningful snake_case identifiers.
+  if (/^test_[A-Za-z0-9_]/.test(clean)) {
+    clean = clean.slice(5);
+  }
+  return clean || String(rawName || "").trim();
+}
 
-  // Coalesce consecutive chunks from the same stream so streamed stdout/stderr (e.g. unittest -v)
-  // reassembles cleanly into complete lines like `test_concurrent_burst ... ok`.
+function coalesceLaneBlocks(lane) {
+  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
   const rawEntries = Array.isArray(lane.logs) ? lane.logs : [];
   const mergedBlocks = [];
   for (const entry of rawEntries) {
@@ -443,9 +489,10 @@ function buildCompactTerminalHtml(lane) {
     }
   }
 
-  // On a completed passing lane with multiple attempts, prefer the final passing test run's output.
+  // Prefer the most recent attempt's test output once stdout/stderr begins streaming,
+  // avoiding duplicated check rows across retry attempts while keeping full logs in Raw view.
   let activeBlocks = mergedBlocks;
-  if (isPass && mergedBlocks.length > 0) {
+  if (mergedBlocks.length > 0) {
     let lastAttemptStart = -1;
     for (let i = mergedBlocks.length - 1; i >= 0; i -= 1) {
       if (mergedBlocks[i].stream === "system" && /^Model responded in|^Attempt \d+/i.test(mergedBlocks[i].text.trim())) {
@@ -459,27 +506,123 @@ function buildCompactTerminalHtml(lane) {
     }
   }
 
-  const cleanLines = [];
-  for (const block of activeBlocks) {
-    const split = block.text.split("\n");
-    for (const rawLine of split) {
+  const allRawLines = [];
+  for (const block of mergedBlocks) {
+    for (const rawLine of block.text.split("\n")) {
       const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      if (/^[-=]{10,}$/.test(trimmed)) continue;
-      // Compact verbose Python unittest class paths so test names fit cleanly without horizontal overflow
-      const compact = rawLine
-        .trimEnd()
-        .replace(/\s+\([A-Za-z0-9_.]+\)\s+\.\.\.\s*/, " · ");
-      cleanLines.push({ stream: block.stream, text: compact });
+      if (!trimmed || /^[-=]{10,}$/.test(trimmed)) continue;
+      allRawLines.push({ stream: block.stream, text: rawLine.trimEnd() });
     }
   }
 
-  if (cleanLines.length === 0) {
-    return `<span class="term-line term-system">Waiting for microVM fork…</span>`;
+  const activeLines = [];
+  for (const block of activeBlocks) {
+    for (const rawLine of block.text.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^[-=]{10,}$/.test(trimmed)) continue;
+      activeLines.push({ stream: block.stream, text: rawLine.trimEnd() });
+    }
   }
 
-  // Keep the most relevant lines (last 8 lines for crisp vertical density)
-  const displayLines = cleanLines.slice(-8);
+  return { activeLines, allRawLines };
+}
+
+function parseLaneTestResults(lane, activeLines) {
+  const checks = [];
+  let durationText = null;
+  let declaredTotal = null;
+  let errorHint = null;
+
+  for (const { text } of activeLines) {
+    const trimmed = text.trim();
+    if (!trimmed) continue;
+
+    // 1. Python unittest -v: `test_foo (test_solution.TestCls.test_foo) ... ok` or `test_foo ... FAIL`
+    const pyMatch =
+      /^([A-Za-z_][A-Za-z0-9_.-]*)(?:\s+\(([^)]*)\))?\s+(?:\.{3}|·)\s*(ok|FAIL|ERROR|skipped(?:\s+.*)?)$/i.exec(
+        trimmed,
+      );
+    if (pyMatch && (pyMatch[1].startsWith("test_") || pyMatch[2])) {
+      const rawResult = pyMatch[3].toLowerCase();
+      const status = rawResult === "ok" ? "pass" : rawResult.startsWith("skipped") ? "skip" : "fail";
+      checks.push({
+        status,
+        name: formatTestDisplayName(pyMatch[1]),
+        raw: trimmed,
+      });
+      continue;
+    }
+
+    // 2. Node --test spec output: `✔ test name (1.23ms)` or `✖ test name (1.23ms)`
+    const nodeSpecMatch = /^([✔✓✖✕])\s+(.+?)(?:\s+\(([0-9.]+\s*(?:ms|s))\))?$/.exec(trimmed);
+    if (nodeSpecMatch) {
+      const mark = nodeSpecMatch[1];
+      const status = mark === "✔" || mark === "✓" ? "pass" : "fail";
+      checks.push({
+        status,
+        name: formatTestDisplayName(nodeSpecMatch[2]),
+        raw: trimmed,
+      });
+      continue;
+    }
+
+    // 3. Node --test TAP output: `ok 1 - test name` / `not ok 2 - test name`
+    const tapMatch = /^(ok|not ok)\s+\d+\s*-\s*(.+)$/i.exec(trimmed);
+    if (tapMatch) {
+      checks.push({
+        status: tapMatch[1].toLowerCase() === "ok" ? "pass" : "fail",
+        name: formatTestDisplayName(tapMatch[2]),
+        raw: trimmed,
+      });
+      continue;
+    }
+
+    // 4. Python unittest summary: `Ran 4 tests in 0.002s`
+    const ranMatch = /^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)\s*s\b/i.exec(trimmed);
+    if (ranMatch) {
+      declaredTotal = Number.parseInt(ranMatch[1], 10);
+      durationText = `${ranMatch[2]} s`;
+      continue;
+    }
+
+    // 5. Node --test duration summary: `# duration_ms 12.34` or `ℹ duration_ms 12.34`
+    const nodeDurMatch = /^(?:ℹ|#)\s*duration_ms\s+([0-9.]+)/i.exec(trimmed);
+    if (nodeDurMatch) {
+      durationText = formatMs(Number.parseFloat(nodeDurMatch[1]));
+      continue;
+    }
+
+    // Capture a concise assertion/error hint for failing lanes.
+    if (!errorHint && /^(?:AssertionError|TypeError|ValueError|SyntaxError|ReferenceError|Error):/i.test(trimmed)) {
+      errorHint = trimmed;
+    }
+  }
+
+  const passedCount = checks.filter((c) => c.status === "pass").length;
+  const failedCount = checks.filter((c) => c.status === "fail").length;
+  if (!durationText && lane.exec_ms !== null && lane.exec_ms !== undefined) {
+    durationText = formatMs(lane.exec_ms);
+  }
+
+  return {
+    checks,
+    passedCount,
+    failedCount,
+    declaredTotal,
+    durationText,
+    errorHint,
+  };
+}
+
+function buildRawTerminalHtml(lane, rawLines, { showChecksToggle = false } = {}) {
+  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
+  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
+
+  if (rawLines.length === 0) {
+    return `<div class="term-raw-list"><span class="term-line term-system">Waiting for microVM fork…</span></div>`;
+  }
+
+  const displayLines = showChecksToggle ? rawLines.slice(-24) : rawLines.slice(-8);
   const logMarkup = displayLines
     .map(({ stream, text }) => {
       const trimmed = text.trim();
@@ -498,28 +641,100 @@ function buildCompactTerminalHtml(lane) {
       ) {
         extra = " is-error-line";
       }
-      return `<span class="term-line term-${escapeHtml(stream)}${extra}">${escapeHtml(text)}</span>`;
+      return `<span class="term-line term-${escapeHtml(stream)}${extra}" title="${escapeHtml(text)}">${escapeHtml(text)}</span>`;
     })
-    .join("\n");
+    .join("");
 
-  // If output is brief on a finished lane and a diff exists, append a concise 2-3 line patch preview
-  let patchSnippet = "";
-  if (displayLines.length <= 5 && lane.diff_text) {
-    const added = String(lane.diff_text)
-      .split("\n")
-      .filter((l) => l.startsWith("+") && !l.startsWith("+++") && l.slice(1).trim().length > 0)
-      .slice(0, 2);
-    if (added.length > 0) {
-      patchSnippet =
-        `<span class="term-divider"></span>` +
-        `<span class="term-patch-label">Patch (+${lane.diff_additions} / -${lane.diff_deletions})</span>` +
-        added
-          .map((line) => `<span class="term-line term-patch-add">${escapeHtml(line.slice(0, 48))}</span>`)
-          .join("\n");
-    }
+  if (!showChecksToggle) {
+    return `<div class="term-raw-list">${logMarkup}</div>`;
   }
 
-  return `${logMarkup}${patchSnippet}`;
+  return `
+    <div class="term-raw-list is-scrollable">${logMarkup}</div>
+    <div class="term-summary-bar">
+      <span class="term-summary-text">Raw output (${rawLines.length} lines)</span>
+      <button
+        type="button"
+        class="term-raw-toggle"
+        data-action="toggle-raw-logs"
+        data-lane-id="${escapeHtml(lane.id)}"
+        aria-pressed="true"
+        title="Return to structured test checks"
+      >Checks</button>
+    </div>
+  `;
+}
+
+function buildCompactTerminalHtml(lane) {
+  const { activeLines, allRawLines } = coalesceLaneBlocks(lane);
+  const parsed = parseLaneTestResults(lane, activeLines);
+  const showRaw = state.rawLogLanes.has(lane.id);
+
+  if (parsed.checks.length > 0 && showRaw) {
+    return buildRawTerminalHtml(lane, allRawLines, { showChecksToggle: true });
+  }
+
+  if (parsed.checks.length > 0) {
+    const checkRows = parsed.checks
+      .map((chk) => {
+        const isPassRow = chk.status === "pass";
+        const rowCls = isPassRow ? "is-pass" : "is-fail";
+        const icon = isPassRow ? ICON_PASS_12 : ICON_FAIL_12;
+        return `
+          <div class="term-check-row ${rowCls}" title="${escapeHtml(chk.raw)}">
+            ${icon}
+            <span class="term-check-name">${escapeHtml(chk.name)}</span>
+          </div>
+        `;
+      })
+      .join("");
+
+    const errorRow =
+      parsed.failedCount > 0 && parsed.errorHint
+        ? `<div class="term-error-note" title="${escapeHtml(parsed.errorHint)}">${escapeHtml(parsed.errorHint)}</div>`
+        : "";
+
+    const summaryParts = [];
+    if (parsed.failedCount > 0) {
+      if (parsed.passedCount > 0) summaryParts.push(`${parsed.passedCount} passed`);
+      summaryParts.push(`${parsed.failedCount} failed`);
+    } else {
+      const passTotal = parsed.declaredTotal && parsed.declaredTotal > parsed.passedCount ? parsed.declaredTotal : parsed.passedCount;
+      summaryParts.push(`${passTotal} passed`);
+    }
+    if (parsed.durationText) {
+      summaryParts.push(parsed.durationText);
+    }
+    const summaryTone = parsed.failedCount > 0 ? "is-fail" : "is-pass";
+
+    return `
+      <div class="term-checks">${checkRows}${errorRow}</div>
+      <div class="term-summary-bar">
+        <span class="term-summary-text ${summaryTone} tabular-nums">${escapeHtml(summaryParts.join(" · "))}</span>
+        <button
+          type="button"
+          class="term-raw-toggle"
+          data-action="toggle-raw-logs"
+          data-lane-id="${escapeHtml(lane.id)}"
+          aria-pressed="false"
+          title="View raw sandbox test logs"
+        >Raw</button>
+      </div>
+    `;
+  }
+
+  return buildRawTerminalHtml(lane, activeLines, { showChecksToggle: false });
+}
+
+function refreshLaneTerminal(lane) {
+  const term = els.laneGrid.querySelector(`[data-lane-terminal="${CSS.escape(lane.id)}"]`);
+  if (!term) return;
+  const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
+  term.innerHTML = buildCompactTerminalHtml(lane);
+  const scrollTarget = term.querySelector(".term-raw-list.is-scrollable") || term;
+  if (nearBottom) {
+    scrollTarget.scrollTop = scrollTarget.scrollHeight;
+  }
 }
 
 function renderRace(race) {
@@ -529,10 +744,7 @@ function renderRace(race) {
   els.pitRaceTitle.textContent = race.title || "";
 
   // Top unified telemetry strip
-  els.kpiBootMs.innerHTML =
-    race.boot_ms !== null
-      ? `${Math.round(race.boot_ms)}<span class="kpi-unit">ms</span>`
-      : `--<span class="kpi-unit">ms</span>`;
+  els.kpiBootMs.innerHTML = formatKpiMsHtml(race.boot_ms);
   els.kpiBaseId.textContent = race.base_sandbox_id ? formatShortSandbox(race.base_sandbox_id) : "Booting…";
   els.kpiSeedSub.textContent =
     race.seed_ms !== null
@@ -540,10 +752,7 @@ function renderRace(race) {
       : "1 base VM · egress deny";
 
   els.kpiForkHeading.textContent = `${race.fork_count}× Firecracker fork`;
-  els.kpiForkMs.innerHTML =
-    race.fork_ms !== null
-      ? `${race.fork_ms < 100 ? race.fork_ms.toFixed(1) : Math.round(race.fork_ms)}<span class="kpi-unit">ms</span>`
-      : `--<span class="kpi-unit">ms</span>`;
+  els.kpiForkMs.innerHTML = formatKpiMsHtml(race.fork_ms, { decimalsUnder100: true });
 
   if (race.fork_mode === "parallel_create") {
     els.kpiForkMode.textContent = "Parallel fallback";
@@ -569,13 +778,15 @@ function renderRace(race) {
   els.btnTimingDrawer.hidden = !(Array.isArray(race.fork_timing) && race.fork_timing.length > 0);
 
   const isRunning = race.status === "booting" || race.status === "forking" || race.status === "racing";
+  const sandboxCounts = resolveSandboxCounts(race);
   els.kpiActiveVms.textContent = String(isRunning ? state.activeVms : 0);
   if (isRunning) {
-    els.kpiVmBadge.textContent = `${race.sandboxes_total || state.activeVms} live`;
+    els.kpiVmBadge.textContent = `${sandboxCounts.total || state.activeVms} live`;
     els.kpiCleanupSub.textContent = "Isolated microVMs · zero egress";
-  } else if (race.sandboxes_total > 0) {
-    els.kpiVmBadge.textContent = `${race.sandboxes_cleaned}/${race.sandboxes_total} torn down`;
-    els.kpiCleanupSub.textContent = `Cleaned in ${formatMs(race.cleanup_ms)} · 0 orphans`;
+  } else if (sandboxCounts.total > 0) {
+    const orphans = Math.max(0, sandboxCounts.total - sandboxCounts.cleaned);
+    els.kpiVmBadge.textContent = `${sandboxCounts.cleaned}/${sandboxCounts.total} torn down`;
+    els.kpiCleanupSub.textContent = `Cleaned in ${formatMs(race.cleanup_ms)} · ${orphans} orphan${orphans === 1 ? "" : "s"}`;
   } else {
     els.kpiVmBadge.textContent = "Idle";
     els.kpiCleanupSub.textContent = "Automatic teardown";
@@ -716,25 +927,10 @@ function renderLaneCardHtml(lane) {
   `;
 }
 
-function appendLogDomOnly(laneId, entry) {
-  const term = els.laneGrid.querySelector(`[data-lane-terminal="${CSS.escape(laneId)}"]`);
-  if (!term) return;
-  const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
-  const lines = String(entry.text ?? "")
-    .replaceAll("\r\n", "\n")
-    .split("\n")
-    .filter((l) => l.trim() && !/^-{10,}$/.test(l.trim()));
-  for (const line of lines) {
-    const span = document.createElement("span");
-    span.className = `term-line term-${entry.stream}`;
-    span.textContent = line.trimEnd();
-    if (term.childNodes.length > 0) {
-      term.appendChild(document.createTextNode("\n"));
-    }
-    term.appendChild(span);
-  }
-  if (nearBottom) {
-    term.scrollTop = term.scrollHeight;
+function appendLogDomOnly(laneId, _entry) {
+  const lane = state.currentRace?.lanes?.find((l) => l.id === laneId);
+  if (lane) {
+    refreshLaneTerminal(lane);
   }
 }
 
@@ -1001,6 +1197,7 @@ async function launchRace(event) {
 
     setEditorsCollapsed(true);
     state.activeDiffLaneId = null;
+    state.rawLogLanes.clear();
     renderRace(data.race);
     attachRaceStream(data.race.id);
     document.getElementById("pit-wall")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1281,6 +1478,7 @@ async function loadRaceById(raceId, options = {}) {
     }
     const data = await res.json();
     state.activeDiffLaneId = data.race.winner_lane_id || null;
+    state.rawLogLanes.clear();
     renderRace(data.race);
     if (["booting", "forking", "racing"].includes(data.race.status)) {
       attachRaceStream(data.race.id);
@@ -1318,6 +1516,7 @@ function exportRaceMarkdown() {
   const race = state.currentRace;
   if (!race) return;
   const winLane = race.lanes.find((l) => l.id === race.winner_lane_id);
+  const sandboxCounts = resolveSandboxCounts(race);
   const lines = [
     `# B3IQ Fork Arena Report — ${race.title}`,
     "",
@@ -1326,7 +1525,7 @@ function exportRaceMarkdown() {
     `- Runtime: \`${race.language}\``,
     `- Base MicroVM Boot: **${formatMs(race.boot_ms)}**`,
     `- ${race.fork_count}× Firecracker Fork (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
-    `- Teardown: ${race.sandboxes_cleaned}/${race.sandboxes_total} VMs cleaned in ${formatMs(race.cleanup_ms)}`,
+    `- Teardown: ${sandboxCounts.cleaned}/${sandboxCounts.total} VMs cleaned in ${formatMs(race.cleanup_ms)}`,
     `- Winner: **${race.winner_strategy || "None"}** (${formatMs(race.winner_total_ms)})`,
     "",
     "## Lane Telemetry",
@@ -1418,6 +1617,13 @@ function bindEvents() {
       openDiffDialog(lane.id);
     } else if (btn.dataset.action === "copy-lane" && lane.candidate_code) {
       void copyText(lane.candidate_code, `Copied ${lane.strategy_short} patch`);
+    } else if (btn.dataset.action === "toggle-raw-logs") {
+      if (state.rawLogLanes.has(lane.id)) {
+        state.rawLogLanes.delete(lane.id);
+      } else {
+        state.rawLogLanes.add(lane.id);
+      }
+      refreshLaneTerminal(lane);
     }
   });
 

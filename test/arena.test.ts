@@ -23,6 +23,7 @@ interface MockB3IQState {
   inferCalls: Array<{ messagesCount: number; system: string }>;
   deletedSandboxes: string[];
   forkStatusOverride: number | null;
+  forkConcurrencyCap: number | null;
   inferFailAll: boolean;
   failOnceStrategyMatch: string | null;
 }
@@ -38,6 +39,7 @@ function createMockB3IQServer() {
     inferCalls: [],
     deletedSandboxes: [],
     forkStatusOverride: null,
+    forkConcurrencyCap: null,
     inferFailAll: false,
     failOnceStrategyMatch: "Strategy 2",
   };
@@ -50,6 +52,7 @@ function createMockB3IQServer() {
     state.inferCalls.length = 0;
     state.deletedSandboxes.length = 0;
     state.forkStatusOverride = null;
+    state.forkConcurrencyCap = null;
     state.inferFailAll = false;
     state.failOnceStrategyMatch = "Strategy 2";
     filesBySandbox.clear();
@@ -110,6 +113,17 @@ function createMockB3IQServer() {
       const body = JSON.parse(await readBody(req)) as { count?: number };
       const count = body.count ?? 1;
       state.forkRequests.push({ baseId, count });
+
+      if (state.forkConcurrencyCap !== null && count > state.forkConcurrencyCap) {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: "sandbox_concurrency_limit",
+            detail: `Org already has 1 sandboxes active; limit of ${1 + state.forkConcurrencyCap} reached`,
+          }),
+        );
+        return;
+      }
 
       if (state.forkStatusOverride !== null) {
         res.writeHead(state.forkStatusOverride, { "content-type": "application/json" });
@@ -402,6 +416,12 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     const js = await jsRes.text();
     assert.match(js, /fetch\("\.\/api\/races"/);
     assert.doesNotMatch(js, /fetch\("\/api\//);
+    // Verify consistent unit spacing (`2.77 s`, never `2.77s`), structured check parsing, and VM count reconciliation.
+    assert.match(js, /toFixed\(2\)\} s`/);
+    assert.match(js, /toFixed\(1\)\} s`/);
+    assert.doesNotMatch(js, /toFixed\([12]\)\}s`/);
+    assert.match(js, /function parseLaneTestResults/);
+    assert.match(js, /function resolveSandboxCounts/);
   });
 
   it("executes a full 5x Firecracker fork race with retry-on-failure, SSE events, SQLite persistence, and 100% sandbox cleanup", async () => {
@@ -538,6 +558,42 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(delRes.status, 200);
     const missingRes = await app.request(`/api/races/${created.id}`);
     assert.equal(missingRes.status, 404);
+  });
+
+  it("reports accurate total/cleaned VM counts for rolling COW fork waves and reconciles legacy 1/1 SQLite races", async () => {
+    mock.reset();
+    mock.state.forkConcurrencyCap = 2;
+    mock.state.failOnceStrategyMatch = null;
+
+    const createRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Rolling Wave Teardown Count Test",
+        language: "python",
+        source_code: "def buggy():\n    return 0\n",
+        test_code: "assert True\n",
+        fork_count: 5,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const { race: created } = (await createRes.json()) as { race: RaceRecord };
+    const finished = await engine.waitForRace(created.id);
+    assert.ok(finished);
+    assert.equal(finished.status, "completed");
+    // 1 base + 5 rolling COW fork wave VMs = 6 created and 6 torn down!
+    assert.equal(finished.sandboxes_total, 6);
+    assert.equal(finished.sandboxes_cleaned, 6);
+    assert.equal(mock.state.deletedSandboxes.length, 6);
+    assert.equal(engine.activeSandboxCount, 0);
+
+    // Simulate a legacy historical SQLite race row that stored `1/1` despite having 1 base VM + 5 distinct lane VMs.
+    db.updateRace(created.id, { sandboxes_total: 1, sandboxes_cleaned: 1 });
+    const hydratedRes = await app.request(`/api/races/${created.id}`);
+    assert.equal(hydratedRes.status, 200);
+    const { race: hydrated } = (await hydratedRes.json()) as { race: RaceRecord };
+    assert.equal(hydrated.sandboxes_total, 6);
+    assert.equal(hydrated.sandboxes_cleaned, 6);
   });
 
   it("passes every eval case in evals/cases.jsonl against POST /api/eval", async () => {
