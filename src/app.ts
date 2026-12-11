@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { RaceInProgressError } from "./arena.ts";
 import type { ForkArenaEngine } from "./arena.ts";
 import { parseServerTiming } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
@@ -10,7 +11,7 @@ import type { ArenaDB } from "./db.ts";
 import { createUnifiedDiff } from "./diff.ts";
 import { PRESET_CHALLENGES, findPresetById } from "./presets.ts";
 import { SOLVER_STRATEGIES, extractCodeFromCompletion, selectStrategies } from "./strategies.ts";
-import type { CreateRaceInput, RaceEvent, SupportedLanguage } from "./types.ts";
+import type { CreateRaceInput, RaceEvent, RaceRecord, SupportedLanguage } from "./types.ts";
 
 const PUBLIC_DIR = fileURLToPath(new URL("../public", import.meta.url));
 const APP_VERSION = "1.0.0";
@@ -42,6 +43,9 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     c.header("X-Content-Type-Options", "nosniff");
   });
 
+  // Eliminate /favicon.ico 404 console noise (modern browsers load ./favicon.svg via <link rel="icon">).
+  app.get("/favicon.ico", (c) => c.body(null, 204));
+
   // Healthcheck for B3IQ readiness probes and operators.
   app.get("/healthz", (c) => {
     const dbOk = db.ping();
@@ -56,6 +60,7 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         demo_mode: config.demoMode,
         active_vms: engine.activeSandboxCount,
         running_races: engine.runningRaceCount,
+        active_race_id: engine.activeRaceId,
         total_races: dbOk ? db.countRaces() : 0,
       },
       dbOk ? 200 : 503,
@@ -100,8 +105,22 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
       return c.json({ error: "validation_error", detail: parsed.error }, 400);
     }
 
-    const { race } = engine.launchRace(parsed.value);
-    return c.json({ race }, 201);
+    try {
+      const { race } = engine.launchRace(parsed.value);
+      return c.json({ race }, 201);
+    } catch (err) {
+      if (err instanceof RaceInProgressError) {
+        return c.json(
+          {
+            error: "race_in_progress",
+            detail: err.message,
+            active_race_id: err.activeRaceId,
+          },
+          409,
+        );
+      }
+      throw err;
+    }
   });
 
   app.get("/api/races/:id", (c) => {
@@ -309,14 +328,22 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         return c.json({ ok: false, action, summary: "Unknown preset_id" }, 400);
       }
       const forkCount = typeof body.fork_count === "number" ? body.fork_count : 2;
-      const { completion } = engine.launchRace({
-        title: preset.title,
-        preset_id: preset.id,
-        language: preset.language,
-        source_code: preset.source_code,
-        test_code: preset.test_code,
-        fork_count: forkCount,
-      });
+      let completion: Promise<RaceRecord>;
+      try {
+        ({ completion } = engine.launchRace({
+          title: preset.title,
+          preset_id: preset.id,
+          language: preset.language,
+          source_code: preset.source_code,
+          test_code: preset.test_code,
+          fork_count: forkCount,
+        }));
+      } catch (err) {
+        if (err instanceof RaceInProgressError) {
+          return c.json({ ok: false, action, summary: err.message }, 409);
+        }
+        throw err;
+      }
       const finished = await completion;
       return c.json({
         ok: finished.status === "completed",

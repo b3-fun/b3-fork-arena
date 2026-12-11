@@ -238,6 +238,17 @@
 
             <span class="b3-vdiv" aria-hidden="true"></span>
 
+            <button
+              type="button"
+              id="btn-new-race"
+              class="b3-btn b3-btn-raised"
+              data-size="sm"
+              title="Clear current race and prepare a new run"
+              hidden
+            >
+              <span>New race</span>
+            </button>
+
             <details id="export-menu" class="b3-menu">
               <summary id="btn-export-menu" class="b3-btn b3-btn-raised" data-size="sm">
                 <span>Export</span>
@@ -271,6 +282,7 @@
         </div>
 
         <div class="b3-card-body pit-body">
+          <div id="race-fallback-banner" class="inline-info" role="status" hidden></div>
           <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
           <div id="lane-grid" class="lane-grid" style="--lanes: 5" aria-live="polite"></div>
         </div>

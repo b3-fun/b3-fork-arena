@@ -9,9 +9,10 @@ import { DemoB3IQClient } from "./demo.ts";
 const config = loadConfig();
 const db = new ArenaDB(config.dbPath);
 
-const recovered = db.markInterruptedRaces();
-if (recovered > 0) {
-  console.log(`[b3-fork-arena] Marked ${recovered} interrupted race(s) from prior run as failed`);
+if (db.recoveredInterruptedRaces > 0) {
+  console.log(
+    `[b3-fork-arena] Marked ${db.recoveredInterruptedRaces} interrupted race(s) from prior run as failed`,
+  );
 }
 
 const b3iqClient = config.demoMode ? new DemoB3IQClient() : new HttpB3IQClient(config);

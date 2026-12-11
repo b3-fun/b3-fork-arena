@@ -2,13 +2,24 @@
 
 **Speculative 5x Firecracker code solver on B3IQ.** Boots one warm microVM, forks it via copy-on-write across 5 competing repair strategies, executes the real unit test suite inside isolated `egress: deny` sandboxes, and streams the first verified `exit 0` diff live.
 
-<a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/deploy-on-b3iq-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/deploy-on-b3iq-light.svg">
-    <img alt="Deploy on B3IQ" src="./assets/deploy-on-b3iq-dark.svg" height="38">
-  </picture>
-</a>
+<p>
+  <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/deploy-on-b3iq-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/deploy-on-b3iq-light.svg">
+      <img alt="Deploy on B3IQ" src="./assets/deploy-on-b3iq-dark.svg" height="38">
+    </picture>
+  </a>&nbsp;
+  <a href="https://fork-arena.b3iq.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/try-live-demo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/try-live-demo-light.svg">
+      <img alt="Try Live Demo" src="./assets/try-live-demo-dark.svg" height="38">
+    </picture>
+  </a>
+</p>
+
+> **Try it live:** [fork-arena.b3iq.app](https://fork-arena.b3iq.app) · **Browse all templates:** [b3iq.org/platform/templates](https://b3iq.org/platform/templates)
 
 <br/>
 

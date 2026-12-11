@@ -17,6 +17,7 @@ import type {
 
 export class ArenaDB {
   readonly dbPath: string;
+  readonly recoveredInterruptedRaces: number;
   readonly #db: DatabaseSync;
   #closed = false;
 
@@ -31,6 +32,7 @@ export class ArenaDB {
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec("PRAGMA busy_timeout = 5000;");
     this.#migrate();
+    this.recoveredInterruptedRaces = this.markInterruptedRaces();
   }
 
   #migrate(): void {
@@ -296,6 +298,7 @@ export class ArenaDB {
 
     const lanes = laneRows.map(hydrateLane);
     const status = String(row.status) as RaceStatus;
+    const forkMode = String(row.fork_mode) as ForkMode;
     const baseSandboxId = row.base_sandbox_id === null ? null : String(row.base_sandbox_id);
 
     // Reconcile historical races that only persisted the base VM count despite spawning per-lane forks.
@@ -304,7 +307,10 @@ export class ArenaDB {
     for (const lane of lanes) {
       if (lane.sandbox_id) observedSandboxes.add(lane.sandbox_id);
     }
-    const minCompletedTotal = status === "completed" && lanes.length > 0 ? 1 + lanes.length : 0;
+    const minCompletedTotal =
+      status === "completed" && forkMode !== "sequential_reuse" && lanes.length > 0
+        ? 1 + lanes.length
+        : 0;
     const rawTotal = Number(row.sandboxes_total);
     const rawCleaned = Number(row.sandboxes_cleaned);
     const isTerminal = status === "completed" || status === "failed";
@@ -328,7 +334,7 @@ export class ArenaDB {
       boot_ms: row.boot_ms === null ? null : Number(row.boot_ms),
       seed_ms: row.seed_ms === null ? null : Number(row.seed_ms),
       fork_ms: row.fork_ms === null ? null : Number(row.fork_ms),
-      fork_mode: String(row.fork_mode) as ForkMode,
+      fork_mode: forkMode,
       fork_timing: parseJsonArray<ServerTimingPhase>(row.fork_timing_json),
       fork_fallback_reason: row.fork_fallback_reason === null ? null : String(row.fork_fallback_reason),
       cleanup_ms: row.cleanup_ms === null ? null : Number(row.cleanup_ms),
@@ -403,16 +409,40 @@ export class ArenaDB {
     const strategyRows = this.#db
       .prepare(`
         SELECT
-          strategy_id,
-          strategy_label,
+          l.strategy_id,
+          l.strategy_label,
           COUNT(*) AS races,
-          SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END) AS passes,
-          SUM(CASE WHEN is_winner = 1 THEN 1 ELSE 0 END) AS wins,
-          AVG(CASE WHEN status = 'passed' THEN total_ms END) AS avg_total_ms,
-          AVG(CASE WHEN status = 'passed' THEN exec_ms END) AS avg_exec_ms
-        FROM lanes
-        WHERE status IN ('passed', 'failed')
-        GROUP BY strategy_id, strategy_label
+          SUM(CASE WHEN l.status = 'passed' THEN 1 ELSE 0 END) AS passes,
+          SUM(CASE WHEN l.is_winner = 1 THEN 1 ELSE 0 END) AS wins,
+          AVG(CASE WHEN l.status = 'passed' THEN l.total_ms END) AS avg_total_ms,
+          AVG(CASE WHEN l.status = 'passed' THEN l.exec_ms END) AS avg_exec_ms
+        FROM lanes l
+        JOIN races r ON r.id = l.race_id
+        WHERE l.status IN ('passed', 'failed')
+          AND NOT (
+            l.status = 'failed'
+            AND (
+              LOWER(COALESCE(l.error_message, '')) LIKE '%concurrency%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%429%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%503%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%node_unavailable%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%service_unavailable%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%rate_limit%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%interrupted by server restart%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%service restarted%'
+              OR LOWER(COALESCE(l.error_message, '')) LIKE '%service shutting down%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%concurrency%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%429%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%503%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%node_unavailable%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%service_unavailable%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%rate_limit%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%interrupted by server restart%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%service restarted%'
+              OR LOWER(COALESCE(r.error_message, '')) LIKE '%service shutting down%'
+            )
+          )
+        GROUP BY l.strategy_id, l.strategy_label
         ORDER BY wins DESC, passes DESC, avg_total_ms ASC
       `)
       .all() as Array<Record<string, unknown>>;
@@ -446,21 +476,43 @@ export class ArenaDB {
   }
 
   /**
-   * On restart, any races still marked booting/forking/racing from a prior crashed process
+   * On restart, any races still marked queued/booting/forking/racing/running from a prior crashed process
    * are marked failed cleanly so the UI never spins forever.
    */
   markInterruptedRaces(): number {
     const now = new Date().toISOString();
-    const res = this.#db
-      .prepare(`
-        UPDATE races
-        SET status = 'failed',
-            error_message = COALESCE(error_message, 'Service restarted while race was in progress'),
-            finished_at = COALESCE(finished_at, ?)
-        WHERE status IN ('booting', 'forking', 'racing')
-      `)
-      .run(now);
-    return Number(res.changes);
+    const reason = "Interrupted by server restart";
+    this.#db.exec("BEGIN");
+    try {
+      this.#db
+        .prepare(`
+          UPDATE lanes
+          SET status = 'failed',
+              error_message = COALESCE(error_message, ?),
+              finished_at = COALESCE(finished_at, ?)
+          WHERE race_id IN (
+            SELECT id FROM races WHERE status IN ('queued', 'booting', 'forking', 'racing', 'running')
+          )
+            AND status NOT IN ('passed', 'failed')
+        `)
+        .run(reason, now);
+
+      const res = this.#db
+        .prepare(`
+          UPDATE races
+          SET status = 'failed',
+              error_message = COALESCE(error_message, ?),
+              finished_at = COALESCE(finished_at, ?)
+          WHERE status IN ('queued', 'booting', 'forking', 'racing', 'running')
+        `)
+        .run(reason, now);
+
+      this.#db.exec("COMMIT");
+      return Number(res.changes);
+    } catch (err) {
+      this.#db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   close(): void {

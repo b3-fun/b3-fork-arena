@@ -2,7 +2,7 @@ export type SupportedLanguage = "python" | "javascript";
 
 export type RaceStatus = "booting" | "forking" | "racing" | "completed" | "failed";
 
-export type ForkMode = "pending" | "fork" | "parallel_create" | "demo";
+export type ForkMode = "pending" | "fork" | "parallel_create" | "sequential_reuse" | "demo";
 
 export type LaneStatus =
   | "queued"

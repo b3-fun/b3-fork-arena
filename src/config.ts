@@ -18,6 +18,30 @@ export interface AppConfig {
   selfSandboxId: string | null;
 }
 
+export function sanitizeApiKey(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const isPlaceholder =
+    lower === "in-sandbox" ||
+    lower === "changeme" ||
+    lower === "change-me" ||
+    lower === "change_me" ||
+    lower === "replace-me" ||
+    lower === "replace_me" ||
+    lower === "placeholder" ||
+    lower === "dummy" ||
+    lower === "none" ||
+    lower === "null" ||
+    lower === "undefined" ||
+    lower.startsWith("replace-with-") ||
+    lower.startsWith("replace_with_") ||
+    lower.startsWith("your-") ||
+    lower.startsWith("your_") ||
+    /^<[^>]+>$/.test(trimmed);
+  return isPlaceholder ? null : trimmed;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] = process.argv): AppConfig {
   const port = parsePositiveInt(env.PORT, 8000);
   const host = env.HOST?.trim() || "0.0.0.0";
@@ -27,13 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
   const rawUrl = env.B3IQ_API_URL?.trim() || env.B3OS_API_URL?.trim() || "http://127.0.0.1:7700";
   const b3iqApiUrl = rawUrl.replace(/\/+$/, "");
 
-  const rawKey = env.B3IQ_API_KEY?.trim() || env.B3OS_API_KEY?.trim() || "";
-  const isPlaceholder =
-    rawKey === "" ||
-    rawKey === "in-sandbox" ||
-    rawKey.startsWith("replace-with-") ||
-    rawKey === "changeme";
-  const b3iqApiKey = isPlaceholder ? null : rawKey;
+  const b3iqApiKey = sanitizeApiKey(env.B3IQ_API_KEY) ?? sanitizeApiKey(env.B3OS_API_KEY);
 
   const model = env.B3IQ_MODEL?.trim() || env.B3OS_MODEL?.trim() || "b3os/default";
   const demoFlag = argv.includes("--demo") || env.DEMO_MODE === "1" || env.DEMO_MODE === "true";

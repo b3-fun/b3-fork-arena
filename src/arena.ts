@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
-import { B3IQError } from "./b3iq.ts";
+import { B3IQError, parseConcurrencySlots } from "./b3iq.ts";
 import type { B3IQClient, SandboxInfo } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
 import type { ArenaDB } from "./db.ts";
@@ -35,23 +35,21 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+export class RaceInProgressError extends Error {
+  readonly activeRaceId: string;
+
+  constructor(activeRaceId: string) {
+    super(`A race (${activeRaceId}) is already in progress. Wait for it to finish before launching another.`);
+    this.name = "RaceInProgressError";
+    this.activeRaceId = activeRaceId;
+  }
+}
+
 function shouldFallbackToParallelCreate(err: unknown): boolean {
   if (!(err instanceof B3IQError)) return false;
   if (err.status === 404 || err.status === 501) return true;
   if (err.status === 409 && err.code.includes("fork")) return true;
   return false;
-}
-
-function parseConcurrencySlots(err: unknown): number | null {
-  if (!(err instanceof B3IQError) || err.status !== 429) return null;
-  if (!err.code.includes("concurrency") && !/limit of \d+/i.test(err.detail)) return null;
-  const m = err.detail.match(/already has (\d+) sandboxes.*?limit of (\d+)/i);
-  if (m) {
-    const current = Number.parseInt(m[1], 10);
-    const limit = Number.parseInt(m[2], 10);
-    return Math.max(1, limit - current);
-  }
-  return 1;
 }
 
 class AsyncSemaphore {
@@ -111,6 +109,11 @@ export class ForkArenaEngine {
     return this.#runningControllers.size;
   }
 
+  get activeRaceId(): string | null {
+    const first = this.#runningControllers.keys().next();
+    return first.done ? null : first.value;
+  }
+
   isRaceRunning(raceId: string): boolean {
     return this.#runningControllers.has(raceId);
   }
@@ -138,6 +141,10 @@ export class ForkArenaEngine {
    * Returns immediately with the persisted race record so callers can attach an SSE stream.
    */
   launchRace(input: CreateRaceInput): { race: RaceRecord; completion: Promise<RaceRecord> } {
+    if (this.#runningControllers.size > 0) {
+      throw new RaceInProgressError(this.activeRaceId ?? "active");
+    }
+
     const raceId = `race_${crypto.randomBytes(6).toString("hex")}`;
     const strategies = selectStrategies(input.fork_count);
     const now = new Date().toISOString();
@@ -369,6 +376,7 @@ export class ForkArenaEngine {
       let forkTiming: ServerTimingPhase[] = [];
       let fallbackReason: string | null = null;
       let forkSemaphore: AsyncSemaphore | null = null;
+      let useSequentialReuse = false;
 
       if (forkableSupported) {
         try {
@@ -383,10 +391,14 @@ export class ForkArenaEngine {
           forkTiming = forked.server_timing;
         } catch (err) {
           const slots = parseConcurrencySlots(err);
-          if (slots !== null) {
+          if (slots !== null && slots <= 0) {
+            useSequentialReuse = true;
+            forkMode = "sequential_reuse";
+            forkMs = null;
+            fallbackReason = "Org sandbox limit reached — ran lanes sequentially in base microVM";
+          } else if (slots !== null) {
             forkSemaphore = new AsyncSemaphore(slots);
             fallbackReason = `Org sandbox concurrency cap reached; rolling COW fork waves (${slots} active fork slot${slots === 1 ? "" : "s"})`;
-            // Probe 1 COW fork timing? Better: each lane COW-forks on demand so zero slots sit idle during inference.
           } else if (shouldFallbackToParallelCreate(err)) {
             fallbackReason = errorMessage(err);
             const fallback = await this.#parallelCreateFallback(
@@ -446,17 +458,19 @@ export class ForkArenaEngine {
       for (let i = 0; i < race.lanes.length; i += 1) {
         const lane = race.lanes[i];
         const forkSbx = forkedSandboxes[i];
-        lane.sandbox_id = forkSbx?.id ?? null;
+        lane.sandbox_id = useSequentialReuse ? baseSandbox.id : (forkSbx?.id ?? null);
         lane.status = "forked";
         lane.started_at = forkTimestamp;
         lane.logs.push({
           ts: forkTimestamp,
           stream: "system",
-          text: forkSemaphore
-            ? `Queued for rolling Firecracker COW fork from ${baseSandbox.id} (parallel inference active)`
-            : forkMode === "parallel_create"
-              ? `Provisioned ${forkSbx.id} via parallel fallback in ${forkMs} ms`
-              : `Forked ${forkSbx.id} from ${baseSandbox.id} via COW in ${forkMs} ms`,
+          text: useSequentialReuse
+            ? `Queued for sequential execution in base microVM ${baseSandbox.id} (org sandbox limit reached)`
+            : forkSemaphore
+              ? `Queued for rolling Firecracker COW fork from ${baseSandbox.id} (parallel inference active)`
+              : forkMode === "parallel_create"
+                ? `Provisioned ${forkSbx.id} via parallel fallback in ${forkMs} ms`
+                : `Forked ${forkSbx.id} from ${baseSandbox.id} via COW in ${forkMs} ms`,
         });
         this.#db.updateLane(lane.id, {
           sandbox_id: lane.sandbox_id,
@@ -464,11 +478,11 @@ export class ForkArenaEngine {
           started_at: lane.started_at,
           logs: lane.logs,
         });
-        if (forkSbx) {
+        if (lane.sandbox_id) {
           laneAssignments.push({
             lane_id: lane.id,
             lane_index: lane.lane_index,
-            sandbox_id: forkSbx.id,
+            sandbox_id: lane.sandbox_id,
           });
         }
       }
@@ -482,59 +496,112 @@ export class ForkArenaEngine {
         active_vms: this.activeSandboxCount,
       });
 
-      // Helper for rolling COW fork waves when org sandbox concurrency is capped.
-      const runWithEphemeralFork = forkSemaphore
-        ? async <T>(lane: LaneRecord, fn: (ephemeralSandboxId: string) => Promise<T>): Promise<T> => {
-            await forkSemaphore!.acquire(signal);
-            let ephemeralId: string | null = null;
-            try {
-              const forked = await this.#b3iq.forkSandbox(
-                baseSandbox.id,
-                1,
-                { ...metadataBase, role: "fork_wave", lane: String(lane.lane_index + 1) },
-                signal,
-              );
-              const sbx = forked.sandboxes[0];
-              ephemeralId = sbx.id;
-              waveTotalCount += 1;
-              this.#activeSandboxes.add(ephemeralId);
-              lane.sandbox_id = ephemeralId;
-              this.#db.updateLane(lane.id, { sandbox_id: ephemeralId });
-              this.#db.updateRace(race.id, {
-                sandboxes_total: createdSandboxIds.length + waveTotalCount,
-              });
-              if (forkMs === null) {
-                forkMs = forked.duration_ms;
-                forkTiming = forked.server_timing;
-                this.#db.updateRace(race.id, {
-                  fork_ms: forkMs,
-                  fork_timing: forkTiming,
-                });
-                this.#emit(race.id, "race.forked", {
-                  fork_ms: forkMs,
-                  fork_mode: forkMode,
-                  fork_timing: forkTiming,
-                  fork_fallback_reason: fallbackReason,
-                  lanes: [{ lane_id: lane.id, lane_index: lane.lane_index, sandbox_id: ephemeralId }],
-                  active_vms: this.activeSandboxCount,
-                });
-              }
-              return await fn(ephemeralId);
-            } finally {
-              if (ephemeralId) {
-                try {
-                  await this.#b3iq.deleteSandbox(ephemeralId);
-                  waveCleanedCount += 1;
-                } catch {
-                  // best-effort teardown
-                } finally {
-                  this.#activeSandboxes.delete(ephemeralId);
-                }
-              }
-              forkSemaphore!.release();
-            }
+      // Helper for sequential base-VM execution when org sandbox limit leaves 0 free fork slots.
+      const baseReuseSemaphore = new AsyncSemaphore(1);
+      const runWithBaseSandboxReuse = async <T>(
+        lane: LaneRecord,
+        fn: (targetSandboxId: string) => Promise<T>,
+      ): Promise<T> => {
+        await baseReuseSemaphore.acquire(signal);
+        try {
+          lane.sandbox_id = baseSandbox.id;
+          this.#db.updateLane(lane.id, { sandbox_id: baseSandbox.id });
+          await this.#resetBaseWorkspace(
+            baseSandbox.id,
+            sourcePath,
+            race.source_code,
+            testPath,
+            race.test_code,
+            runtime.sourceFilename,
+            runtime.testFilename,
+            signal,
+          );
+          return await fn(baseSandbox.id);
+        } finally {
+          try {
+            await this.#b3iq.writeFile(baseSandbox.id, sourcePath, race.source_code, signal);
+          } catch {
+            // Best-effort cleanup if aborted or sandbox already stopped.
           }
-        : null;
+          baseReuseSemaphore.release();
+        }
+      };
+
+      // Helper for rolling COW fork waves when org sandbox concurrency is capped (>= 1 free slot).
+      const runWithEphemeralFork = useSequentialReuse
+        ? runWithBaseSandboxReuse
+        : forkSemaphore
+          ? async <T>(lane: LaneRecord, fn: (ephemeralSandboxId: string) => Promise<T>): Promise<T> => {
+              await forkSemaphore!.acquire(signal);
+              let ephemeralId: string | null = null;
+              let fallbackToBaseReuse = false;
+              try {
+                let forked;
+                try {
+                  forked = await this.#b3iq.forkSandbox(
+                    baseSandbox.id,
+                    1,
+                    { ...metadataBase, role: "fork_wave", lane: String(lane.lane_index + 1) },
+                    signal,
+                  );
+                } catch (forkErr) {
+                  if (parseConcurrencySlots(forkErr) !== null) {
+                    fallbackToBaseReuse = true;
+                  } else {
+                    throw forkErr;
+                  }
+                }
+                if (!fallbackToBaseReuse && forked) {
+                  const sbx = forked.sandboxes[0];
+                  ephemeralId = sbx.id;
+                  waveTotalCount += 1;
+                  this.#activeSandboxes.add(ephemeralId);
+                  lane.sandbox_id = ephemeralId;
+                  this.#db.updateLane(lane.id, { sandbox_id: ephemeralId });
+                  this.#db.updateRace(race.id, {
+                    sandboxes_total: createdSandboxIds.length + waveTotalCount,
+                  });
+                  if (forkMs === null) {
+                    forkMs = forked.duration_ms;
+                    forkTiming = forked.server_timing;
+                    this.#db.updateRace(race.id, {
+                      fork_ms: forkMs,
+                      fork_timing: forkTiming,
+                    });
+                    this.#emit(race.id, "race.forked", {
+                      fork_ms: forkMs,
+                      fork_mode: forkMode,
+                      fork_timing: forkTiming,
+                      fork_fallback_reason: fallbackReason,
+                      lanes: [{ lane_id: lane.id, lane_index: lane.lane_index, sandbox_id: ephemeralId }],
+                      active_vms: this.activeSandboxCount,
+                    });
+                  }
+                  return await fn(ephemeralId);
+                }
+              } finally {
+                if (ephemeralId) {
+                  try {
+                    await this.#b3iq.deleteSandbox(ephemeralId);
+                    waveCleanedCount += 1;
+                  } catch {
+                    // best-effort teardown
+                  } finally {
+                    this.#activeSandboxes.delete(ephemeralId);
+                  }
+                }
+                forkSemaphore!.release();
+              }
+
+              forkMode = "sequential_reuse";
+              fallbackReason = "Org sandbox limit reached — ran lanes sequentially in base microVM";
+              this.#db.updateRace(race.id, {
+                fork_mode: forkMode,
+                fork_fallback_reason: fallbackReason,
+              });
+              return await runWithBaseSandboxReuse(lane, fn);
+            }
+          : null;
 
       // Phase 3: Race all forked microVMs concurrently with distinct solving strategies.
       let winnerClaimed = false;
@@ -648,6 +715,9 @@ export class ForkArenaEngine {
         sandboxes_cleaned: cleanedSandboxes,
       });
 
+      // Release race lock before emitting race.finished so immediate subsequent launches never collide.
+      this.#runningControllers.delete(race.id);
+
       const finalRace = this.#db.getRace(race.id);
       if (finalRace) {
         this.#emit(race.id, "race.finished", {
@@ -658,6 +728,39 @@ export class ForkArenaEngine {
     }
 
     return this.#db.getRace(race.id) ?? race;
+  }
+
+  async #resetBaseWorkspace(
+    sandboxId: string,
+    sourcePath: string,
+    originalSource: string,
+    testPath: string,
+    originalTest: string,
+    sourceFilename: string,
+    testFilename: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await this.#b3iq.execCommand(
+        sandboxId,
+        [
+          "sh",
+          "-c",
+          `if [ -d .git ]; then git checkout -- . && git clean -fd; else find . -mindepth 1 ! -name '${sourceFilename}' ! -name '${testFilename}' -exec rm -rf {} + 2>/dev/null || true; fi`,
+        ],
+        {
+          cwd: WORKSPACE_DIR,
+          timeoutMs: Math.min(5_000, this.#config.execTimeoutMs),
+          signal,
+        },
+      );
+    } catch {
+      // Best-effort clean; always overwrite clean source & test files below.
+    }
+    await Promise.all([
+      this.#b3iq.writeFile(sandboxId, sourcePath, originalSource, signal),
+      this.#b3iq.writeFile(sandboxId, testPath, originalTest, signal),
+    ]);
   }
 
   async #parallelCreateFallback(
@@ -671,7 +774,7 @@ export class ForkArenaEngine {
     signal: AbortSignal,
   ): Promise<{ sandboxes: SandboxInfo[]; duration_ms: number }> {
     const start = performance.now();
-    const sandboxes = await Promise.all(
+    const results = await Promise.allSettled(
       Array.from({ length: forkCount }, async (_, idx) => {
         const created = await this.#b3iq.createSandbox(
           {
@@ -693,6 +796,21 @@ export class ForkArenaEngine {
         return created.sandbox;
       }),
     );
+
+    const sandboxes: SandboxInfo[] = [];
+    let firstError: unknown = null;
+    for (const res of results) {
+      if (res.status === "fulfilled") {
+        sandboxes.push(res.value);
+      } else if (firstError === null) {
+        firstError = res.reason;
+      }
+    }
+
+    if (firstError !== null) {
+      throw firstError;
+    }
+
     return {
       sandboxes,
       duration_ms: roundMs(performance.now() - start),
@@ -798,7 +916,7 @@ export class ForkArenaEngine {
             model: race.model,
             messages,
             temperature: strategy.temperature,
-            max_tokens: 3072,
+            max_tokens: 4096,
             signal,
           });
         } finally {

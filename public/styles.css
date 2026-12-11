@@ -385,6 +385,31 @@ h3 {
   font-family: var(--b3-font-mono);
 }
 
+.inline-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--hp4-warm-soft);
+  box-shadow: inset 0 0 0 1px var(--hp4-warm-line);
+  color: var(--hp4-warm-text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.inline-info-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgb(255 184 0 / 0.18);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .editor-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -685,6 +710,15 @@ h3 {
 .lane-terminal.is-fail-output .term-stderr,
 .term-line.is-error-line {
   color: var(--term-stderr);
+}
+
+.term-fail-reason {
+  font-family: var(--b3-font-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--term-stderr);
+  white-space: normal;
+  word-break: break-word;
 }
 
 .lane-terminal.is-pass-output .term-stderr {

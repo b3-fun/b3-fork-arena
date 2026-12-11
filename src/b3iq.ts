@@ -1,18 +1,35 @@
+import { sanitizeApiKey } from "./config.ts";
 import type { AppConfig } from "./config.ts";
 import type { ChatMessage } from "./strategies.ts";
 import type { ServerTimingPhase } from "./types.ts";
+
+export interface B3IQLimitInfo {
+  id: string;
+  limit: number;
+  unit: string;
+  current: number;
+}
+
+export interface B3IQErrorOptions {
+  limit?: B3IQLimitInfo | null;
+  retryAfterMs?: number | null;
+}
 
 export class B3IQError extends Error {
   readonly status: number;
   readonly code: string;
   readonly detail: string;
+  readonly limit: B3IQLimitInfo | null;
+  readonly retryAfterMs: number | null;
 
-  constructor(status: number, code: string, detail: string) {
+  constructor(status: number, code: string, detail: string, options: B3IQErrorOptions = {}) {
     super(`${code} (HTTP ${status}): ${detail}`);
     this.name = "B3IQError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.limit = options.limit ?? null;
+    this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }
 
@@ -119,15 +136,135 @@ function roundMs(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+export function parseRetryAfterMs(header: string | null, nowMs = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number.parseFloat(trimmed);
+    return Number.isFinite(secs) ? Math.max(0, Math.round(secs * 1000)) : null;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.max(0, parsedDate - nowMs);
+  }
+  return null;
+}
+
+export function computeRetryDelayMs(
+  attempt: number,
+  retryAfterMs: number | null,
+  baseDelayMs = 400,
+  maxDelayMs = 5_000,
+): number {
+  if (retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return Math.min(maxDelayMs, retryAfterMs);
+  }
+  const exp = baseDelayMs * 2 ** Math.max(0, attempt);
+  return Math.min(maxDelayMs, exp);
+}
+
+/**
+ * Extracts remaining free sandbox slots from a 429 concurrency-limit error.
+ * Prefers the structured `limit: { id, limit, unit, current }` payload and falls back to regex parsing.
+ * Returns `0` when the org is already at or above its sandbox cap, or `null` for non-concurrency errors.
+ */
+export function parseConcurrencySlots(err: unknown): number | null {
+  if (!(err instanceof B3IQError) || err.status !== 429) return null;
+  if (err.limit) {
+    const isSandboxLimit =
+      err.code.includes("concurrency") ||
+      /sandbox|concurrency|vm/i.test(err.limit.id) ||
+      /sandbox|vm/i.test(err.limit.unit);
+    if (isSandboxLimit) {
+      return Math.max(0, Math.trunc(err.limit.limit - err.limit.current));
+    }
+  }
+  if (
+    !err.code.includes("concurrency") &&
+    !/limit of \d+/i.test(err.detail) &&
+    !/\d+\s*\/\s*\d+\s*sandbox/i.test(err.detail)
+  ) {
+    return null;
+  }
+  const m = err.detail.match(/already has (\d+) sandboxes.*?limit of (\d+)/i);
+  if (m) {
+    const current = Number.parseInt(m[1], 10);
+    const limit = Number.parseInt(m[2], 10);
+    return Math.max(0, limit - current);
+  }
+  const m2 = err.detail.match(/(\d+)\s*\/\s*(\d+)\s*sandbox/i);
+  if (m2) {
+    const current = Number.parseInt(m2[1], 10);
+    const limit = Number.parseInt(m2[2], 10);
+    return Math.max(0, limit - current);
+  }
+  return 1;
+}
+
+function extractOrgSandboxLimit(err: B3IQError): number | null {
+  if (err.limit) {
+    const isSandboxLimit =
+      err.code.includes("concurrency") ||
+      /sandbox|concurrency|vm/i.test(err.limit.id) ||
+      /sandbox|vm/i.test(err.limit.unit);
+    if (isSandboxLimit) return Math.trunc(err.limit.limit);
+  }
+  const m = err.detail.match(/limit of (\d+)/i) ?? err.detail.match(/\d+\s*\/\s*(\d+)\s*sandbox/i);
+  if (m) {
+    const parsed = Number.parseInt(m[1], 10);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 503;
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    signal?.throwIfAborted();
+    return;
+  }
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface HttpB3IQClientOptions {
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  maxRetryDelayMs?: number;
+}
+
 export class HttpB3IQClient implements B3IQClient {
   readonly baseUrl: string;
   readonly apiKey: string | null;
   readonly inferTimeoutMs: number;
+  readonly maxRetries: number;
+  readonly retryBaseDelayMs: number;
+  readonly maxRetryDelayMs: number;
 
-  constructor(config: Pick<AppConfig, "b3iqApiUrl" | "b3iqApiKey" | "inferTimeoutMs">) {
+  constructor(
+    config: Pick<AppConfig, "b3iqApiUrl" | "b3iqApiKey" | "inferTimeoutMs">,
+    options: HttpB3IQClientOptions = {},
+  ) {
     this.baseUrl = config.b3iqApiUrl.replace(/\/+$/, "");
-    this.apiKey = config.b3iqApiKey;
+    this.apiKey = sanitizeApiKey(config.b3iqApiKey);
     this.inferTimeoutMs = config.inferTimeoutMs;
+    this.maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 3));
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 400);
+    this.maxRetryDelayMs = Math.max(0, options.maxRetryDelayMs ?? 5_000);
   }
 
   #headers(extra: Record<string, string> = {}, includeInSandboxBearer = false): Record<string, string> {
@@ -146,9 +283,11 @@ export class HttpB3IQClient implements B3IQClient {
   }
 
   async #parseError(res: Response): Promise<B3IQError> {
+    const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
     const text = await res.text().catch(() => "");
     let code = `http_${res.status}`;
     let detail = res.statusText || "request failed";
+    let limit: B3IQLimitInfo | null = null;
     try {
       const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
       const errObj =
@@ -159,10 +298,65 @@ export class HttpB3IQClient implements B3IQClient {
       else if (typeof errObj.type === "string" && errObj.type) code = errObj.type;
       if (typeof errObj.detail === "string" && errObj.detail) detail = errObj.detail;
       else if (typeof errObj.message === "string" && errObj.message) detail = errObj.message;
+
+      const rawLimit =
+        errObj.limit && typeof errObj.limit === "object"
+          ? (errObj.limit as Record<string, unknown>)
+          : parsed.limit && typeof parsed.limit === "object"
+            ? (parsed.limit as Record<string, unknown>)
+            : null;
+      if (
+        rawLimit &&
+        typeof rawLimit.limit === "number" &&
+        Number.isFinite(rawLimit.limit) &&
+        typeof rawLimit.current === "number" &&
+        Number.isFinite(rawLimit.current)
+      ) {
+        limit = {
+          id: typeof rawLimit.id === "string" ? rawLimit.id : "",
+          limit: rawLimit.limit,
+          unit: typeof rawLimit.unit === "string" ? rawLimit.unit : "",
+          current: rawLimit.current,
+        };
+      }
     } catch {
       if (text.trim()) detail = text.trim().slice(0, 300);
     }
-    return new B3IQError(res.status, code, detail);
+    return new B3IQError(res.status, code, detail, { limit, retryAfterMs });
+  }
+
+  async #fetchWithRetry(
+    makeRequest: () => Promise<Response>,
+    options: {
+      signal?: AbortSignal;
+      allow404?: boolean;
+      shouldRetryError?: (err: B3IQError) => boolean;
+    } = {},
+  ): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await makeRequest();
+      if (res.ok || (options.allow404 && res.status === 404)) {
+        return res;
+      }
+
+      const err = await this.#parseError(res);
+      const canRetry =
+        attempt < this.maxRetries &&
+        isRetryableStatus(err.status) &&
+        (!options.shouldRetryError || options.shouldRetryError(err));
+
+      if (!canRetry) {
+        throw err;
+      }
+
+      const delayMs = computeRetryDelayMs(
+        attempt,
+        err.retryAfterMs,
+        this.retryBaseDelayMs,
+        this.maxRetryDelayMs,
+      );
+      await sleepAbortable(delayMs, options.signal);
+    }
   }
 
   async createSandbox(
@@ -170,25 +364,28 @@ export class HttpB3IQClient implements B3IQClient {
     signal?: AbortSignal,
   ): Promise<{ sandbox: SandboxInfo; duration_ms: number }> {
     const started = performance.now();
-    const res = await fetch(`${this.baseUrl}/v1/sandboxes`, {
-      method: "POST",
-      headers: this.#headers({ "content-type": "application/json" }),
-      body: JSON.stringify({
-        template: params.template,
-        vcpu: params.vcpu,
-        memory_mib: params.memory_mib,
-        timeout_s: params.timeout_s,
-        on_idle: "stop",
-        egress: params.egress,
-        ...(params.forkable !== undefined ? { forkable: params.forkable } : {}),
-        ...(params.metadata ? { metadata: params.metadata } : {}),
-      }),
-      signal: this.#combineSignals(60_000, signal),
+    const body = JSON.stringify({
+      template: params.template,
+      vcpu: params.vcpu,
+      memory_mib: params.memory_mib,
+      timeout_s: params.timeout_s,
+      on_idle: "stop",
+      egress: params.egress,
+      ...(params.forkable !== undefined ? { forkable: params.forkable } : {}),
+      ...(params.metadata ? { metadata: params.metadata } : {}),
     });
 
-    if (!res.ok) {
-      throw await this.#parseError(res);
-    }
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/sandboxes`, {
+          method: "POST",
+          headers: this.#headers({ "content-type": "application/json" }),
+          body,
+          signal: this.#combineSignals(60_000, signal),
+        }),
+      { signal },
+    );
+
     const sandbox = (await res.json()) as SandboxInfo;
     const duration_ms = roundMs(performance.now() - started);
     return { sandbox, duration_ms };
@@ -196,16 +393,16 @@ export class HttpB3IQClient implements B3IQClient {
 
   async writeFile(sandboxId: string, filePath: string, content: string, signal?: AbortSignal): Promise<void> {
     const qs = new URLSearchParams({ path: filePath, mkdir: "1" });
-    const res = await fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?${qs}`, {
-      method: "PUT",
-      headers: this.#headers({ "content-type": "application/octet-stream" }),
-      body: content,
-      signal: this.#combineSignals(30_000, signal),
-    });
-
-    if (!res.ok) {
-      throw await this.#parseError(res);
-    }
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?${qs}`, {
+          method: "PUT",
+          headers: this.#headers({ "content-type": "application/octet-stream" }),
+          body: content,
+          signal: this.#combineSignals(30_000, signal),
+        }),
+      { signal },
+    );
     await res.text().catch(() => "");
   }
 
@@ -216,19 +413,35 @@ export class HttpB3IQClient implements B3IQClient {
     signal?: AbortSignal,
   ): Promise<ForkSandboxResult> {
     const started = performance.now();
-    const res = await fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/fork`, {
-      method: "POST",
-      headers: this.#headers({ "content-type": "application/json" }),
-      body: JSON.stringify({
-        count,
-        ...(metadata ? { metadata } : {}),
-      }),
-      signal: this.#combineSignals(30_000, signal),
+    const bodyText = JSON.stringify({
+      count,
+      ...(metadata ? { metadata } : {}),
     });
 
-    if (!res.ok) {
-      throw await this.#parseError(res);
-    }
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/fork`, {
+          method: "POST",
+          headers: this.#headers({ "content-type": "application/json" }),
+          body: bodyText,
+          signal: this.#combineSignals(30_000, signal),
+        }),
+      {
+        signal,
+        shouldRetryError: (err) => {
+          if (err.status !== 429) return true;
+          // If batch fork asks for more sandboxes than the org's total limit (including base VM),
+          // fail fast so the arena switches directly to rolling waves or sequential reuse.
+          if (count > 1) {
+            const cap = extractOrgSandboxLimit(err);
+            if (cap !== null && cap < count + 1) {
+              return false;
+            }
+          }
+          return true;
+        },
+      },
+    );
 
     const serverTiming = parseServerTiming(res.headers.get("server-timing"));
     const body = (await res.json()) as
@@ -261,26 +474,24 @@ export class HttpB3IQClient implements B3IQClient {
 
   async execCommand(sandboxId: string, cmd: string[], options: ExecCommandOptions): Promise<ExecCommandResult> {
     const started = performance.now();
-    const res = await fetch(
-      `${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec?stream=true`,
-      {
-        method: "POST",
-        headers: this.#headers({
-          "content-type": "application/json",
-          accept: "text/event-stream, application/json",
+    const body = JSON.stringify({
+      cmd,
+      cwd: options.cwd,
+      timeout_ms: options.timeoutMs,
+    });
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec?stream=true`, {
+          method: "POST",
+          headers: this.#headers({
+            "content-type": "application/json",
+            accept: "text/event-stream, application/json",
+          }),
+          body,
+          signal: this.#combineSignals(options.timeoutMs + 10_000, options.signal),
         }),
-        body: JSON.stringify({
-          cmd,
-          cwd: options.cwd,
-          timeout_ms: options.timeoutMs,
-        }),
-        signal: this.#combineSignals(options.timeoutMs + 10_000, options.signal),
-      },
+      { signal: options.signal },
     );
-
-    if (!res.ok) {
-      throw await this.#parseError(res);
-    }
 
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("text/event-stream") && res.body) {
@@ -396,35 +607,37 @@ export class HttpB3IQClient implements B3IQClient {
   }
 
   async deleteSandbox(sandboxId: string): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
-      method: "DELETE",
-      headers: this.#headers(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    // 404 on teardown means the VM already stopped/expired; treat as cleanly deleted.
-    if (!res.ok && res.status !== 404) {
-      throw await this.#parseError(res);
-    }
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
+          method: "DELETE",
+          headers: this.#headers(),
+          signal: AbortSignal.timeout(15_000),
+        }),
+      { allow404: true },
+    );
     await res.text().catch(() => "");
   }
 
   async chatCompletion(params: ChatCompletionParams): Promise<ChatCompletionResult> {
     const started = performance.now();
-    const res = await fetch(`${this.baseUrl}/v1/infer/chat/completions`, {
-      method: "POST",
-      headers: this.#headers({ "content-type": "application/json" }, true),
-      body: JSON.stringify({
-        model: params.model,
-        messages: params.messages,
-        temperature: params.temperature,
-        max_tokens: params.max_tokens ?? 2048,
-      }),
-      signal: this.#combineSignals(this.inferTimeoutMs, params.signal),
+    const body = JSON.stringify({
+      model: params.model,
+      messages: params.messages,
+      temperature: params.temperature,
+      max_tokens: params.max_tokens ?? 2048,
     });
 
-    if (!res.ok) {
-      throw await this.#parseError(res);
-    }
+    const res = await this.#fetchWithRetry(
+      () =>
+        fetch(`${this.baseUrl}/v1/infer/chat/completions`, {
+          method: "POST",
+          headers: this.#headers({ "content-type": "application/json" }, true),
+          body,
+          signal: this.#combineSignals(this.inferTimeoutMs, params.signal),
+        }),
+      { signal: params.signal },
+    );
 
     const data = (await res.json()) as {
       model?: string;

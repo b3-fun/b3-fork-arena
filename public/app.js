@@ -24,6 +24,18 @@ const PRESET_SHORT_LABELS = {
   "dag-async-scheduler": "Async DAG",
 };
 
+const LANE_STATUS_RANK = {
+  queued: 0,
+  forked: 1,
+  thinking: 2,
+  applying: 3,
+  testing: 4,
+  retrying: 5,
+  passed: 6,
+  failed: 6,
+  error: 6,
+};
+
 const state = {
   presets: [],
   strategies: [],
@@ -34,7 +46,11 @@ const state = {
   modalDiffMode: "split",
   modalLaneId: null,
   eventSource: null,
+  sseConnected: false,
+  sseFallbackStartTimer: null,
   pollTimer: null,
+  isLaunching: false,
+  healthStatus: "ready",
   activeVms: 0,
   timerRaf: null,
   demoMode: false,
@@ -82,8 +98,10 @@ const els = {
   pitHeading: document.getElementById("pit-heading"),
   pitRaceTitle: document.getElementById("pit-race-title"),
   raceStatusBanner: document.getElementById("race-status-banner"),
+  raceFallbackBanner: document.getElementById("race-fallback-banner"),
   raceErrorBanner: document.getElementById("race-error-banner"),
   laneGrid: document.getElementById("lane-grid"),
+  btnNewRace: document.getElementById("btn-new-race"),
   exportMenu: document.getElementById("export-menu"),
   btnExportMd: document.getElementById("btn-export-md"),
   btnExportJson: document.getElementById("btn-export-json"),
@@ -220,7 +238,10 @@ function resolveSandboxCounts(race) {
     if (lane.sandbox_id) observed.add(lane.sandbox_id);
   }
   const minCompletedTotal =
-    race?.status === "completed" && Array.isArray(race.lanes) && race.lanes.length > 0
+    race?.status === "completed" &&
+    race?.fork_mode !== "sequential_reuse" &&
+    Array.isArray(race.lanes) &&
+    race.lanes.length > 0
       ? 1 + race.lanes.length
       : 0;
   const rawTotal = Number(race?.sandboxes_total || 0);
@@ -232,6 +253,57 @@ function resolveSandboxCounts(race) {
       ? Math.max(rawCleaned, total)
       : Math.min(rawCleaned, total);
   return { total, cleaned };
+}
+
+function isRaceActive(race) {
+  return Boolean(race && ["queued", "booting", "forking", "racing", "running"].includes(race.status));
+}
+
+function syncRuntimePill() {
+  if (state.healthStatus === "offline") {
+    els.runtimePill.dataset.tone = "error";
+    els.runtimeLabel.textContent = "Offline";
+    return;
+  }
+  if (state.healthStatus === "degraded") {
+    els.runtimePill.dataset.tone = "error";
+    els.runtimeLabel.textContent = "Degraded";
+    return;
+  }
+  const race = state.currentRace;
+  if (isRaceActive(race)) {
+    els.runtimePill.dataset.tone = "brand";
+    els.runtimeLabel.textContent = "Racing…";
+    return;
+  }
+  if (race && (race.status === "failed" || race.status === "error")) {
+    els.runtimePill.dataset.tone = "error";
+    els.runtimeLabel.textContent = "Race failed";
+    return;
+  }
+  if (state.demoMode) {
+    els.runtimePill.dataset.tone = "warning";
+    els.runtimeLabel.textContent = "Demo mode";
+    return;
+  }
+  els.runtimePill.dataset.tone = "live";
+  els.runtimeLabel.textContent = "Ready";
+}
+
+function syncLaunchControls() {
+  const count = Number(els.inputForkCount.value) || 5;
+  const active = state.isLaunching || isRaceActive(state.currentRace);
+  els.btnLaunch.disabled = active;
+  if (state.isLaunching) {
+    els.btnLaunchLabel.textContent = "Launching…";
+  } else if (isRaceActive(state.currentRace)) {
+    els.btnLaunchLabel.textContent = "Racing…";
+  } else {
+    els.btnLaunchLabel.textContent = `Race ${count} VMs`;
+  }
+  if (els.btnNewRace) {
+    els.btnNewRace.hidden = !state.currentRace || isRaceActive(state.currentRace);
+  }
 }
 
 function formatShortSandbox(id) {
@@ -274,47 +346,62 @@ function downloadFile(filename, content, mimeType) {
 async function fetchHealth() {
   try {
     const res = await fetch("./healthz", { cache: "no-store" });
-    const data = await res.json();
+    const data = await res.json().catch(() => null);
+    if (!data) {
+      state.healthStatus = "offline";
+      syncRuntimePill();
+      return;
+    }
     state.demoMode = Boolean(data.demo_mode);
     state.activeVms = Number(data.active_vms ?? 0);
 
-    if (data.demo_mode) {
-      els.runtimePill.dataset.tone = "warning";
-      els.runtimeLabel.textContent = "Demo mode";
-    } else if (data.ok) {
-      els.runtimePill.dataset.tone = "live";
-      els.runtimeLabel.textContent = "Ready";
+    if (res.ok && data.ok) {
+      state.healthStatus = data.demo_mode ? "demo" : "ready";
     } else {
-      els.runtimePill.dataset.tone = "error";
-      els.runtimeLabel.textContent = "Degraded";
+      state.healthStatus = "degraded";
     }
+    syncRuntimePill();
   } catch {
-    els.runtimePill.dataset.tone = "error";
-    els.runtimeLabel.textContent = "Offline";
+    state.healthStatus = "offline";
+    syncRuntimePill();
   }
 }
 
 async function loadInitialData() {
-  const [presetsRes, strategiesRes] = await Promise.all([
-    fetch("./api/presets", { cache: "no-store" }),
-    fetch("./api/strategies", { cache: "no-store" }),
-  ]);
-  const presetsJson = await presetsRes.json();
-  const strategiesJson = await strategiesRes.json();
+  try {
+    const [presetsRes, strategiesRes] = await Promise.all([
+      fetch("./api/presets", { cache: "no-store" }),
+      fetch("./api/strategies", { cache: "no-store" }),
+    ]);
+    if (!presetsRes.ok || !strategiesRes.ok) {
+      throw new Error(`Failed to load arena catalog (HTTP ${!presetsRes.ok ? presetsRes.status : strategiesRes.status})`);
+    }
+    const [presetsJson, strategiesJson] = await Promise.all([
+      presetsRes.json(),
+      strategiesRes.json(),
+    ]);
 
-  state.presets = presetsJson.presets || [];
-  state.strategies = strategiesJson.strategies || [];
+    state.presets = presetsJson.presets || [];
+    state.strategies = strategiesJson.strategies || [];
 
-  renderPresetBar();
-  if (state.presets.length > 0) {
-    selectPreset(state.presets[0].id);
-  }
-  setEditorsCollapsed(true);
-  renderIdleLanes();
-  const races = await loadHistory();
-  const latestCompleted = races.find((r) => r.status === "completed");
-  if (latestCompleted && !state.currentRace) {
-    await loadRaceById(latestCompleted.id, { scroll: false });
+    renderPresetBar();
+    if (state.presets.length > 0) {
+      selectPreset(state.presets[0].id);
+    }
+    setEditorsCollapsed(true);
+    renderIdleLanes();
+    syncLaunchControls();
+    const races = await loadHistory();
+    const activeRemote = races.find((r) => isRaceActive(r));
+    const latestCompleted = races.find((r) => r.status === "completed");
+    if (activeRemote && !state.currentRace) {
+      await loadRaceById(activeRemote.id, { scroll: false });
+    } else if (latestCompleted && !state.currentRace) {
+      await loadRaceById(latestCompleted.id, { scroll: false });
+    }
+  } catch (err) {
+    showFormError(err instanceof Error ? err.message : "Failed to initialize Fork Arena");
+    showToast("Could not load presets");
   }
 }
 
@@ -382,7 +469,7 @@ function setForkCount(count) {
 
 function updateForkCountUI() {
   const count = Number(els.inputForkCount.value) || 5;
-  els.btnLaunchLabel.textContent = `Race ${count} VMs`;
+  syncLaunchControls();
   if (!state.currentRace) {
     els.kpiForkHeading.textContent = `${count}× fork`;
     els.pitRaceTitle.textContent = "";
@@ -608,9 +695,28 @@ function parseLaneTestResults(lane, activeLines) {
   };
 }
 
-function buildCompactTerminalHtml(lane) {
+function formatConciseLaneError(lane, race) {
+  const raw = String(lane?.error_message || race?.error_message || "").trim();
+  if (/concurrency|429|sandbox.*limit/i.test(raw) && !lane?.candidate_code) {
+    return "Skipped — org sandbox concurrency limit reached";
+  }
+  if (/interrupted by server restart|service restarted/i.test(raw)) {
+    return "Interrupted by server restart";
+  }
+  if (/node_unavailable|503/i.test(raw)) {
+    return "Skipped — B3IQ node temporarily unavailable";
+  }
+  if (raw) {
+    return raw.length > 140 ? `${raw.slice(0, 137)}…` : raw;
+  }
+  return "Lane failed before test execution";
+}
+
+function buildCompactTerminalHtml(lane, race = state.currentRace) {
   const { activeLines } = coalesceLaneBlocks(lane);
   const parsed = parseLaneTestResults(lane, activeLines);
+  const laneFailed = lane.status === "failed" || lane.status === "error";
+  const raceFailed = race?.status === "failed" || race?.status === "error";
 
   if (parsed.checks.length > 0) {
     const checkRows = parsed.checks
@@ -636,13 +742,20 @@ function buildCompactTerminalHtml(lane) {
   }
 
   if (activeLines.length === 0) {
+    if (laneFailed || raceFailed) {
+      const reason = formatConciseLaneError(lane, race);
+      return `<div class="term-raw-list"><span class="term-fail-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span></div>`;
+    }
     return `<div class="term-raw-list"><span class="term-line term-system">Waiting for microVM fork…</span></div>`;
   }
 
-  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
-  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
-  const logMarkup = activeLines
-    .slice(-5)
+  const isPass = lane.status === "passed" || (lane.exit_code === 0 && !laneFailed);
+  const isFail = laneFailed || (lane.exit_code !== null && lane.exit_code !== 0);
+  const recentLines = activeLines.slice(-5);
+  const hasVisibleErrorLine = recentLines.some(
+    ({ stream, text }) => stream === "stderr" || /^(?:ERROR|FAIL|Skipped|Interrupted)/i.test(text.trim()),
+  );
+  const logMarkup = recentLines
     .map(({ stream, text }) => {
       const trimmed = text.trim();
       let extra = "";
@@ -655,21 +768,65 @@ function buildCompactTerminalHtml(lane) {
     })
     .join("");
 
-  return `<div class="term-raw-list">${logMarkup}</div>`;
+  const extraFailRow =
+    (laneFailed || raceFailed) && !hasVisibleErrorLine
+      ? `<span class="term-fail-reason" title="${escapeHtml(formatConciseLaneError(lane, race))}">${escapeHtml(formatConciseLaneError(lane, race))}</span>`
+      : "";
+
+  return `<div class="term-raw-list">${logMarkup}${extraFailRow}</div>`;
+}
+
+function captureTerminalScrollPositions() {
+  const saved = new Map();
+  for (const term of els.laneGrid.querySelectorAll("[data-lane-terminal]")) {
+    const scroller = term.querySelector(".term-checks, .term-raw-list");
+    if (scroller && scroller.scrollTop > 0) {
+      saved.set(term.dataset.laneTerminal, scroller.scrollTop);
+    }
+  }
+  return saved;
+}
+
+function restoreTerminalScrollPositions(saved) {
+  if (!saved || saved.size === 0) return;
+  for (const [laneId, top] of saved.entries()) {
+    const term = els.laneGrid.querySelector(`[data-lane-terminal="${CSS.escape(laneId)}"]`);
+    const scroller = term?.querySelector(".term-checks, .term-raw-list");
+    if (scroller) {
+      scroller.scrollTop = top;
+    }
+  }
 }
 
 function refreshLaneTerminal(lane) {
   const term = els.laneGrid.querySelector(`[data-lane-terminal="${CSS.escape(lane.id)}"]`);
   if (!term) return;
-  term.innerHTML = buildCompactTerminalHtml(lane);
+  const prevScroller = term.querySelector(".term-checks, .term-raw-list");
+  const prevScrollTop = prevScroller ? prevScroller.scrollTop : 0;
+  const wasNearBottom = prevScroller
+    ? prevScroller.scrollHeight - prevScroller.clientHeight - prevScroller.scrollTop < 12
+    : true;
+  term.innerHTML = buildCompactTerminalHtml(lane, state.currentRace);
+  const nextScroller = term.querySelector(".term-checks, .term-raw-list");
+  if (nextScroller) {
+    nextScroller.scrollTop = wasNearBottom ? nextScroller.scrollHeight : prevScrollTop;
+  }
+}
+
+function formatFallbackBadgeLabel(race) {
+  if (race.fork_mode === "sequential_reuse") return "Sequential base VM";
+  if (race.fork_mode === "parallel_create") return "Parallel fallback";
+  if (/rolling/i.test(race.fork_fallback_reason || "")) return "Rolling COW waves";
+  return "Adaptive mode";
 }
 
 function renderRace(race) {
+  const savedScrolls = captureTerminalScrollPositions();
   state.currentRace = race;
   els.laneGrid.style.setProperty("--lanes", String(race.fork_count));
   els.pitRaceTitle.textContent = race.title || "";
 
-  const isRunning = race.status === "booting" || race.status === "forking" || race.status === "racing";
+  const isRunning = isRaceActive(race);
   const passedCount = race.lanes.filter((l) => l.status === "passed").length;
   const sandboxCounts = resolveSandboxCounts(race);
 
@@ -680,10 +837,14 @@ function renderRace(race) {
   // 2. N× fork
   els.kpiForkHeading.textContent = `${race.fork_count}× fork`;
   els.kpiForkMs.innerHTML = formatKpiMsHtml(race.fork_ms, { decimalsUnder100: true });
-  if (race.fork_mode === "parallel_create") {
+  if (race.fork_mode === "sequential_reuse") {
+    els.kpiForkSub.textContent = "Sequential in base VM";
+  } else if (race.fork_mode === "parallel_create") {
     els.kpiForkSub.textContent = "Parallel sandbox create";
   } else if (race.fork_mode === "demo") {
     els.kpiForkSub.textContent = "Simulated COW clone";
+  } else if (race.fork_fallback_reason) {
+    els.kpiForkSub.textContent = "Rolling COW waves";
   } else {
     els.kpiForkSub.textContent = "Copy-on-write clone";
   }
@@ -704,7 +865,7 @@ function renderRace(race) {
   els.kpiPassRate.textContent = `${passedCount} / ${race.fork_count}`;
   if (isRunning) {
     const liveVms = state.activeVms || sandboxCounts.total || race.fork_count;
-    els.kpiCleanupSub.textContent = `${liveVms} active microVMs`;
+    els.kpiCleanupSub.textContent = `${liveVms} active microVM${liveVms === 1 ? "" : "s"}`;
   } else if (sandboxCounts.total > 0) {
     const orphans = Math.max(0, sandboxCounts.total - sandboxCounts.cleaned);
     els.kpiCleanupSub.textContent =
@@ -725,7 +886,7 @@ function renderRace(race) {
   if (race.status === "completed") {
     els.raceStatusBanner.dataset.tone = "live";
     els.raceStatusBanner.innerHTML = `<span class="b3-live-dot" aria-hidden="true"></span><span id="race-status-text">${passedCount}/${race.fork_count} passed</span>`;
-  } else if (race.status === "failed") {
+  } else if (race.status === "failed" || race.status === "error") {
     els.raceStatusBanner.dataset.tone = "error";
     els.raceStatusBanner.innerHTML = `<span class="b3-live-dot" aria-hidden="true"></span><span id="race-status-text">Race failed</span>`;
   } else {
@@ -739,18 +900,29 @@ function renderRace(race) {
     els.raceStatusBanner.innerHTML = `<span class="b3-live-dot" aria-hidden="true"></span><span id="race-status-text">${escapeHtml(runMsg)}</span>`;
   }
 
+  if (race.fork_fallback_reason) {
+    const badge = formatFallbackBadgeLabel(race);
+    els.raceFallbackBanner.innerHTML = `<span class="inline-info-badge">${escapeHtml(badge)}</span><span>${escapeHtml(race.fork_fallback_reason)}</span>`;
+    els.raceFallbackBanner.hidden = false;
+  } else {
+    els.raceFallbackBanner.hidden = true;
+    els.raceFallbackBanner.textContent = "";
+  }
+
   if (race.error_message) {
     els.raceErrorBanner.textContent = race.error_message;
     els.raceErrorBanner.hidden = false;
   } else {
     els.raceErrorBanner.hidden = true;
+    els.raceErrorBanner.textContent = "";
   }
 
   els.btnExportMd.disabled = false;
   els.btnExportJson.disabled = false;
 
-  // Render racing lane cards
-  els.laneGrid.innerHTML = race.lanes.map((lane) => renderLaneCardHtml(lane)).join("");
+  // Render racing lane cards and preserve terminal scroll positions
+  els.laneGrid.innerHTML = race.lanes.map((lane) => renderLaneCardHtml(lane, race)).join("");
+  restoreTerminalScrollPositions(savedScrolls);
 
   // Show diff workbench if any lane has candidate code
   const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
@@ -763,6 +935,9 @@ function renderRace(race) {
     els.diffSection.hidden = true;
   }
 
+  syncRuntimePill();
+  syncLaunchControls();
+
   if (isRunning) {
     startElapsedLoop();
   } else {
@@ -770,10 +945,10 @@ function renderRace(race) {
   }
 }
 
-function renderLaneCardHtml(lane) {
+function renderLaneCardHtml(lane, race = state.currentRace) {
   const classes = ["lane-col", lane.is_winner ? "is-winner" : ""].filter(Boolean).join(" ");
   const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
-  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
+  const isFail = lane.status === "failed" || lane.status === "error" || (lane.exit_code !== null && lane.exit_code !== 0);
   const termToneClass = isFail ? " is-fail-output" : isPass ? " is-pass-output" : "";
 
   const elapsedVal =
@@ -788,7 +963,7 @@ function renderLaneCardHtml(lane) {
       ? `${formatMs(lane.exec_ms)} tests`
       : lane.infer_ms !== null && lane.infer_ms !== undefined
         ? `${formatMs(lane.infer_ms)} infer`
-        : lane.status === "failed"
+        : lane.status === "failed" || lane.status === "error"
           ? "no test run"
           : "running…";
 
@@ -810,7 +985,7 @@ function renderLaneCardHtml(lane) {
         </div>
       </div>
 
-      <div class="lane-terminal${termToneClass}" data-lane-terminal="${escapeHtml(lane.id)}">${buildCompactTerminalHtml(lane)}</div>
+      <div class="lane-terminal${termToneClass}" data-lane-terminal="${escapeHtml(lane.id)}">${buildCompactTerminalHtml(lane, race)}</div>
 
       <div class="lane-footer">
         <span class="diff-stat-chip tabular-nums">
@@ -1066,7 +1241,15 @@ function openTimingDialog() {
       </div>
       <div class="telemetry-summary-cell">
         <span class="b3-label">Fork mode</span>
-        <span class="telemetry-summary-val">${escapeHtml(race.fork_mode === "parallel_create" ? "Parallel create" : race.fork_mode === "demo" ? "Demo fork" : "COW fork")}</span>
+        <span class="telemetry-summary-val">${escapeHtml(
+          race.fork_mode === "sequential_reuse"
+            ? "Sequential reuse"
+            : race.fork_mode === "parallel_create"
+              ? "Parallel create"
+              : race.fork_mode === "demo"
+                ? "Demo fork"
+                : "COW fork",
+        )}</span>
       </div>
       <div class="telemetry-summary-cell">
         <span class="b3-label">Teardown</span>
@@ -1101,15 +1284,19 @@ function openTimingDialog() {
     `
     : `<p class="b3-label" style="margin:0">No Server-Timing header phases recorded for this run (boot ${escapeHtml(formatMs(race.boot_ms))}, seed ${escapeHtml(formatMs(race.seed_ms))}, cleanup ${escapeHtml(formatMs(race.cleanup_ms))}).</p>`;
 
-  els.timingDialogBody.innerHTML = `${summaryStrip}${phasesHtml}`;
+  const fallbackNoteHtml = race.fork_fallback_reason
+    ? `<div class="inline-info" style="margin-bottom:14px"><span class="inline-info-badge">${escapeHtml(formatFallbackBadgeLabel(race))}</span><span>${escapeHtml(race.fork_fallback_reason)}</span></div>`
+    : "";
+
+  els.timingDialogBody.innerHTML = `${summaryStrip}${fallbackNoteHtml}${phasesHtml}`;
   els.timingDialog.showModal();
 }
 
 // ---------------- Launching & Streaming a Live Race ----------------
-function closeActiveStream() {
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
+function stopFallbackPolling() {
+  if (state.sseFallbackStartTimer) {
+    clearTimeout(state.sseFallbackStartTimer);
+    state.sseFallbackStartTimer = null;
   }
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
@@ -1117,8 +1304,78 @@ function closeActiveStream() {
   }
 }
 
+function closeActiveStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  state.sseConnected = false;
+  stopFallbackPolling();
+}
+
+function mergePolledRace(current, incoming) {
+  if (!current || current.id !== incoming.id) return incoming;
+  const isIncomingTerminal = incoming.status === "completed" || incoming.status === "failed";
+  const mergedLanes = (incoming.lanes || []).map((inLane) => {
+    const prev = (current.lanes || []).find((l) => l.id === inLane.id);
+    if (!prev) return inLane;
+    const prevRank = LANE_STATUS_RANK[prev.status] ?? 0;
+    const inRank = LANE_STATUS_RANK[inLane.status] ?? 0;
+    const keepPrevLogs =
+      !isIncomingTerminal &&
+      inLane.status !== "passed" &&
+      inLane.status !== "failed" &&
+      Array.isArray(prev.logs) &&
+      prev.logs.length > (Array.isArray(inLane.logs) ? inLane.logs.length : 0);
+    const keepPrevStatus =
+      !isIncomingTerminal &&
+      inLane.attempt <= prev.attempt &&
+      prevRank > inRank;
+    return {
+      ...inLane,
+      status: keepPrevStatus ? prev.status : inLane.status,
+      started_at: inLane.started_at || prev.started_at,
+      logs: keepPrevLogs ? prev.logs : inLane.logs,
+    };
+  });
+  return {
+    ...incoming,
+    lanes: mergedLanes,
+  };
+}
+
+function startFallbackPolling(raceId) {
+  if (state.pollTimer || state.sseConnected) return;
+  state.pollTimer = setInterval(async () => {
+    if (state.sseConnected) {
+      stopFallbackPolling();
+      return;
+    }
+    try {
+      const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data?.race) return;
+      const merged = mergePolledRace(state.currentRace, data.race);
+      if (merged.winner_lane_id && !state.activeDiffLaneId) {
+        state.activeDiffLaneId = merged.winner_lane_id;
+      }
+      renderRace(merged);
+      if (merged.status === "completed" || merged.status === "failed") {
+        closeActiveStream();
+        void loadHistory();
+      }
+    } catch {
+      // ignore transient poll failures
+    }
+  }, 1000);
+}
+
 async function launchRace(event) {
   event?.preventDefault();
+  if (state.isLaunching || isRaceActive(state.currentRace)) {
+    return;
+  }
   hideFormError();
 
   const title = els.inputTitle.value.trim();
@@ -1134,8 +1391,8 @@ async function launchRace(event) {
   }
 
   closeActiveStream();
-  els.btnLaunch.disabled = true;
-  els.btnLaunchLabel.textContent = "Launching…";
+  state.isLaunching = true;
+  syncLaunchControls();
 
   try {
     const res = await fetch("./api/races", {
@@ -1151,9 +1408,12 @@ async function launchRace(event) {
       }),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      showFormError(data.detail || data.error || `Request failed (${res.status})`);
+      showFormError(data.detail || data.error || `Request failed (HTTP ${res.status})`);
+      if (res.status === 409 && data.active_race_id) {
+        void loadRaceById(data.active_race_id, { scroll: false });
+      }
       return;
     }
 
@@ -1165,8 +1425,8 @@ async function launchRace(event) {
   } catch (err) {
     showFormError(err instanceof Error ? err.message : "Failed to launch race");
   } finally {
-    els.btnLaunch.disabled = false;
-    updateForkCountUI();
+    state.isLaunching = false;
+    syncLaunchControls();
   }
 }
 
@@ -1174,6 +1434,22 @@ function attachRaceStream(raceId) {
   closeActiveStream();
   const es = new EventSource(`./api/races/${encodeURIComponent(raceId)}/stream`);
   state.eventSource = es;
+
+  const markSseAlive = () => {
+    state.sseConnected = true;
+    stopFallbackPolling();
+  };
+
+  // Start fallback polling ONLY if SSE fails to open within 2.5s (e.g. proxy buffering/blocking).
+  state.sseFallbackStartTimer = setTimeout(() => {
+    if (!state.sseConnected && state.currentRace?.id === raceId && isRaceActive(state.currentRace)) {
+      startFallbackPolling(raceId);
+    }
+  }, 2500);
+
+  es.onopen = () => {
+    markSseAlive();
+  };
 
   const parseData = (e) => {
     try {
@@ -1184,6 +1460,7 @@ function attachRaceStream(raceId) {
   };
 
   es.addEventListener("snapshot", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev?.payload?.race) return;
     state.activeVms = Number(ev.payload.active_vms ?? 0);
@@ -1191,6 +1468,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.started", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? 0);
@@ -1198,10 +1476,13 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.base_ready", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? 1);
-    state.currentRace.status = "forking";
+    if (isRaceActive(state.currentRace)) {
+      state.currentRace.status = "forking";
+    }
     state.currentRace.base_sandbox_id = ev.payload.base_sandbox_id;
     state.currentRace.boot_ms = ev.payload.boot_ms;
     state.currentRace.seed_ms = ev.payload.seed_ms;
@@ -1209,33 +1490,53 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.forked", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? state.currentRace.fork_count + 1);
-    state.currentRace.status = "racing";
-    state.currentRace.fork_ms = ev.payload.fork_ms;
-    state.currentRace.fork_mode = ev.payload.fork_mode;
-    state.currentRace.fork_timing = ev.payload.fork_timing || [];
-    state.currentRace.fork_fallback_reason = ev.payload.fork_fallback_reason || null;
+    if (isRaceActive(state.currentRace)) {
+      state.currentRace.status = "racing";
+    }
+    if (ev.payload.fork_ms !== undefined) state.currentRace.fork_ms = ev.payload.fork_ms;
+    if (ev.payload.fork_mode !== undefined) state.currentRace.fork_mode = ev.payload.fork_mode;
+    if (Array.isArray(ev.payload.fork_timing) && ev.payload.fork_timing.length > 0) {
+      state.currentRace.fork_timing = ev.payload.fork_timing;
+    }
+    if (ev.payload.fork_fallback_reason !== undefined) {
+      state.currentRace.fork_fallback_reason = ev.payload.fork_fallback_reason || null;
+    }
     const nowIso = ev.ts || new Date().toISOString();
     for (const assign of ev.payload.lanes || []) {
       const lane = state.currentRace.lanes.find((l) => l.id === assign.lane_id);
       if (lane) {
-        lane.sandbox_id = assign.sandbox_id;
-        lane.status = "forked";
-        lane.started_at = nowIso;
+        if (assign.sandbox_id) {
+          lane.sandbox_id = assign.sandbox_id;
+        }
+        // Never downgrade a lane already in thinking/applying/testing/retrying/passed/failed back to forked,
+        // and never overwrite an existing started_at timestamp on rolling wave updates.
+        const currentRank = LANE_STATUS_RANK[lane.status] ?? 0;
+        if (currentRank < LANE_STATUS_RANK.forked) {
+          lane.status = "forked";
+        }
+        if (!lane.started_at) {
+          lane.started_at = nowIso;
+        }
       }
     }
     renderRace(state.currentRace);
   });
 
   es.addEventListener("lane.status", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     const lane = state.currentRace.lanes.find((l) => l.id === ev.payload.lane_id);
     if (!lane) return;
+    const isAlreadyTerminal = lane.status === "passed" || lane.status === "failed";
+    const incomingTerminal = ev.payload.status === "passed" || ev.payload.status === "failed";
+    const nextStatus = isAlreadyTerminal && !incomingTerminal ? lane.status : ev.payload.status;
     Object.assign(lane, {
-      status: ev.payload.status,
+      status: nextStatus,
       attempt: ev.payload.attempt,
       infer_ms: ev.payload.infer_ms,
       exec_ms: ev.payload.exec_ms,
@@ -1256,6 +1557,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("lane.log", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     const lane = state.currentRace.lanes.find((l) => l.id === ev.payload.lane_id);
@@ -1265,6 +1567,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("lane.completed", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev?.payload?.lane || !state.currentRace) return;
     const idx = state.currentRace.lanes.findIndex((l) => l.id === ev.payload.lane.id);
@@ -1282,9 +1585,19 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.error", (e) => {
+    markSseAlive();
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
+    state.currentRace.status = "failed";
     state.currentRace.error_message = ev.payload.error || "Race failed";
+    for (const lane of state.currentRace.lanes || []) {
+      if (lane.status !== "passed" && lane.status !== "failed") {
+        lane.status = "failed";
+        if (!lane.error_message) {
+          lane.error_message = state.currentRace.error_message;
+        }
+      }
+    }
     renderRace(state.currentRace);
   });
 
@@ -1299,35 +1612,21 @@ function attachRaceStream(raceId) {
   });
 
   es.onerror = () => {
-    if (state.currentRace && (state.currentRace.status === "completed" || state.currentRace.status === "failed")) {
+    state.sseConnected = false;
+    if (state.currentRace && !isRaceActive(state.currentRace)) {
       closeActiveStream();
+      return;
     }
+    // Only fall back to DB polling while SSE is disconnected.
+    startFallbackPolling(raceId);
   };
-
-  state.pollTimer = setInterval(async () => {
-    try {
-      const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data?.race) return;
-      if (data.race.winner_lane_id && !state.activeDiffLaneId) {
-        state.activeDiffLaneId = data.race.winner_lane_id;
-      }
-      renderRace(data.race);
-      if (data.race.status === "completed" || data.race.status === "failed") {
-        closeActiveStream();
-        void loadHistory();
-      }
-    } catch {
-      // ignore transient poll failures
-    }
-  }, 450);
 }
 
 // ---------------- History & Strategy Leaderboard ----------------
 async function loadHistory() {
   try {
     const res = await fetch("./api/races?limit=30", { cache: "no-store" });
+    if (!res.ok) return [];
     const data = await res.json();
     const races = data.races || [];
     const stats = data.stats || {};
@@ -1451,6 +1750,34 @@ async function loadRaceById(raceId, options = {}) {
   }
 }
 
+function clearCurrentRaceView() {
+  closeActiveStream();
+  stopElapsedLoop();
+  state.currentRace = null;
+  state.activeDiffLaneId = null;
+  els.diffSection.hidden = true;
+  els.raceErrorBanner.hidden = true;
+  els.raceErrorBanner.textContent = "";
+  els.raceFallbackBanner.hidden = true;
+  els.raceFallbackBanner.textContent = "";
+  els.pitRaceTitle.textContent = "";
+  els.btnExportMd.disabled = true;
+  els.btnExportJson.disabled = true;
+  els.btnTimingDrawer.hidden = true;
+  els.btnHistoryTiming.hidden = true;
+  els.kpiBootMs.innerHTML = `--<span class="kpi-unit"> ms</span>`;
+  els.kpiForkMs.innerHTML = `--<span class="kpi-unit"> ms</span>`;
+  els.kpiForkSub.textContent = "Copy-on-write clone";
+  els.kpiWinnerName.textContent = "Standby";
+  els.kpiWinnerSub.textContent = "Fastest passing lane wins";
+  els.kpiPassRate.textContent = "--";
+  els.kpiCleanupSub.textContent = "Automatic teardown";
+  els.raceStatusBanner.dataset.tone = "live";
+  els.raceStatusBanner.innerHTML = `<span id="race-status-text">Ready</span>`;
+  syncRuntimePill();
+  updateForkCountUI();
+}
+
 async function deleteRaceById(raceId) {
   try {
     const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { method: "DELETE" });
@@ -1460,21 +1787,7 @@ async function deleteRaceById(raceId) {
       return;
     }
     if (state.currentRace?.id === raceId) {
-      state.currentRace = null;
-      els.diffSection.hidden = true;
-      els.btnExportMd.disabled = true;
-      els.btnExportJson.disabled = true;
-      els.btnTimingDrawer.hidden = true;
-      els.btnHistoryTiming.hidden = true;
-      els.kpiBootMs.innerHTML = `--<span class="kpi-unit"> ms</span>`;
-      els.kpiForkMs.innerHTML = `--<span class="kpi-unit"> ms</span>`;
-      els.kpiWinnerName.textContent = "Standby";
-      els.kpiWinnerSub.textContent = "Fastest passing lane wins";
-      els.kpiPassRate.textContent = "--";
-      els.kpiCleanupSub.textContent = "Automatic teardown";
-      els.raceStatusBanner.dataset.tone = "live";
-      els.raceStatusBanner.innerHTML = `<span id="race-status-text">Ready</span>`;
-      updateForkCountUI();
+      clearCurrentRaceView();
     }
     showToast("Race deleted");
     await loadHistory();
@@ -1574,6 +1887,12 @@ function bindEvents() {
   });
 
   els.raceForm.addEventListener("submit", launchRace);
+  els.btnNewRace?.addEventListener("click", () => {
+    if (isRaceActive(state.currentRace)) return;
+    clearCurrentRaceView();
+    hideFormError();
+    els.btnLaunch.focus();
+  });
   els.btnTimingDrawer.addEventListener("click", () => {
     closeMenus();
     openTimingDialog();
@@ -1663,7 +1982,13 @@ function bindEvents() {
       closeMenus();
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !els.btnLaunch.disabled) {
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      e.key === "Enter" &&
+      !els.btnLaunch.disabled &&
+      !state.isLaunching &&
+      !isRaceActive(state.currentRace)
+    ) {
       e.preventDefault();
       void launchRace();
       return;

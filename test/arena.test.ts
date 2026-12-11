@@ -7,16 +7,32 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createApp } from "../src/app.ts";
 import { ForkArenaEngine } from "../src/arena.ts";
-import { HttpB3IQClient, parseServerTiming } from "../src/b3iq.ts";
-import { loadConfig } from "../src/config.ts";
+import {
+  B3IQError,
+  HttpB3IQClient,
+  computeRetryDelayMs,
+  parseConcurrencySlots,
+  parseRetryAfterMs,
+  parseServerTiming,
+} from "../src/b3iq.ts";
+import { loadConfig, sanitizeApiKey } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
 import { createUnifiedDiff } from "../src/diff.ts";
 import { DEMO_REFERENCE_SOLUTIONS, PRESET_CHALLENGES } from "../src/presets.ts";
 import { extractCodeFromCompletion } from "../src/strategies.ts";
 import type { RaceRecord } from "../src/types.ts";
 
+interface MockCreateResponse {
+  status: number;
+  body?: Record<string, unknown>;
+  retryAfter?: string;
+  delayMs?: number;
+}
+
 interface MockB3IQState {
   createdSandboxes: Array<{ id: string; body: Record<string, unknown> }>;
+  createAttemptCount: number;
+  authHeadersSeen: Array<{ pathname: string; authorization: string | undefined }>;
   writtenFiles: Array<{ id: string; path: string; content: string }>;
   forkRequests: Array<{ baseId: string; count: number }>;
   execCalls: Array<{ id: string; cmd: string[] }>;
@@ -24,6 +40,9 @@ interface MockB3IQState {
   deletedSandboxes: string[];
   forkStatusOverride: number | null;
   forkConcurrencyCap: number | null;
+  forkStructuredLimit: { id: string; limit: number; unit: string; current: number } | null;
+  createSandboxScript: MockCreateResponse[];
+  createSandboxDelayMs: number;
   inferFailAll: boolean;
   failOnceStrategyMatch: string | null;
 }
@@ -33,6 +52,8 @@ function createMockB3IQServer() {
   const filesBySandbox = new Map<string, Map<string, string>>();
   const state: MockB3IQState = {
     createdSandboxes: [],
+    createAttemptCount: 0,
+    authHeadersSeen: [],
     writtenFiles: [],
     forkRequests: [],
     execCalls: [],
@@ -40,12 +61,17 @@ function createMockB3IQServer() {
     deletedSandboxes: [],
     forkStatusOverride: null,
     forkConcurrencyCap: null,
+    forkStructuredLimit: null,
+    createSandboxScript: [],
+    createSandboxDelayMs: 0,
     inferFailAll: false,
     failOnceStrategyMatch: "Strategy 2",
   };
 
   const reset = () => {
     state.createdSandboxes.length = 0;
+    state.createAttemptCount = 0;
+    state.authHeadersSeen.length = 0;
     state.writtenFiles.length = 0;
     state.forkRequests.length = 0;
     state.execCalls.length = 0;
@@ -53,6 +79,9 @@ function createMockB3IQServer() {
     state.deletedSandboxes.length = 0;
     state.forkStatusOverride = null;
     state.forkConcurrencyCap = null;
+    state.forkStructuredLimit = null;
+    state.createSandboxScript.length = 0;
+    state.createSandboxDelayMs = 0;
     state.inferFailAll = false;
     state.failOnceStrategyMatch = "Strategy 2";
     filesBySandbox.clear();
@@ -70,10 +99,33 @@ function createMockB3IQServer() {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
     const method = req.method ?? "GET";
+    state.authHeadersSeen.push({
+      pathname,
+      authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+    });
 
     // POST /v1/sandboxes
     if (method === "POST" && pathname === "/v1/sandboxes") {
       const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+      state.createAttemptCount += 1;
+
+      const scripted = state.createSandboxScript.shift();
+      if (scripted?.delayMs) {
+        await new Promise((r) => setTimeout(r, scripted.delayMs));
+      } else if (state.createSandboxDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, state.createSandboxDelayMs));
+      }
+
+      if (scripted && scripted.status >= 400) {
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (scripted.retryAfter !== undefined) {
+          headers["retry-after"] = scripted.retryAfter;
+        }
+        res.writeHead(scripted.status, headers);
+        res.end(JSON.stringify(scripted.body ?? { code: `http_${scripted.status}`, detail: "Scripted error" }));
+        return;
+      }
+
       seq += 1;
       const id = `sbx_mock_${seq}`;
       filesBySandbox.set(id, new Map());
@@ -113,6 +165,18 @@ function createMockB3IQServer() {
       const body = JSON.parse(await readBody(req)) as { count?: number };
       const count = body.count ?? 1;
       state.forkRequests.push({ baseId, count });
+
+      if (state.forkStructuredLimit !== null) {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: "concurrency_limited",
+            detail: "Organization sandbox concurrency limit reached",
+            limit: state.forkStructuredLimit,
+          }),
+        );
+        return;
+      }
 
       if (state.forkConcurrencyCap !== null && count > state.forkConcurrencyCap) {
         res.writeHead(429, { "content-type": "application/json" });
@@ -289,6 +353,175 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.equal(extractCodeFromCompletion("export const x = 1;"), "export const x = 1;\n");
   });
 
+  it("parses structured 429 limit objects, regex fallback, Retry-After caps, and filters placeholder API keys", () => {
+    const structuredZero = new B3IQError(429, "concurrency_limited", "Org sandbox limit reached", {
+      limit: { id: "org_sandboxes", limit: 3, unit: "sandboxes", current: 3 },
+    });
+    assert.equal(parseConcurrencySlots(structuredZero), 0);
+
+    const structuredTwo = new B3IQError(429, "concurrency_limited", "Org sandbox limit reached", {
+      limit: { id: "org_sandboxes", limit: 5, unit: "sandboxes", current: 3 },
+    });
+    assert.equal(parseConcurrencySlots(structuredTwo), 2);
+
+    const regexZero = new B3IQError(
+      429,
+      "sandbox_concurrency_limit",
+      "Org already has 3 sandboxes active; limit of 3 reached",
+    );
+    assert.equal(parseConcurrencySlots(regexZero), 0);
+
+    const nonConcurrency = new B3IQError(400, "bad_request", "Invalid parameter");
+    assert.equal(parseConcurrencySlots(nonConcurrency), null);
+
+    // Retry-After parsing and 5s cap
+    assert.equal(parseRetryAfterMs("2"), 2000);
+    assert.equal(computeRetryDelayMs(0, parseRetryAfterMs("30"), 400, 5_000), 5_000);
+    assert.equal(computeRetryDelayMs(1, null, 400, 5_000), 800);
+
+    // Placeholder API key filtering and B3OS_API_KEY fallback
+    for (const bad of [
+      "",
+      "in-sandbox",
+      "your-b3iq-api-key-here",
+      "replace-me",
+      "replace-with-local-dev-key-only",
+      "changeme",
+      "<api-key>",
+    ]) {
+      assert.equal(sanitizeApiKey(bad), null, `Expected placeholder "${bad}" to be filtered`);
+    }
+    const cfgFallback = loadConfig({
+      B3IQ_API_KEY: "your-b3iq-api-key-here",
+      B3OS_API_KEY: "b3os_real_token_123",
+    });
+    assert.equal(cfgFallback.b3iqApiKey, "b3os_real_token_123");
+    assert.equal(cfgFallback.model, "b3os/default");
+  });
+
+  it("recovers leftover queued/booting/racing races on DB startup and excludes infra/429 failures from leaderboard", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3-fork-arena-db-"));
+    const dbPath = path.join(tmpDir, "arena.db");
+    try {
+      const db1 = new ArenaDB(dbPath);
+      const makeRace = (
+        id: string,
+        status: RaceRecord["status"],
+        errorMsg: string | null,
+        laneStatus: RaceRecord["lanes"][number]["status"],
+        laneErr: string | null,
+        isWinner = false,
+      ): RaceRecord => ({
+        id,
+        title: `Race ${id}`,
+        preset_id: null,
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 2,
+        model: "b3os/default",
+        status,
+        base_sandbox_id: "sbx_base",
+        boot_ms: 10,
+        seed_ms: 5,
+        fork_ms: 20,
+        fork_mode: "fork",
+        fork_timing: [],
+        fork_fallback_reason: null,
+        cleanup_ms: 5,
+        sandboxes_total: 3,
+        sandboxes_cleaned: 3,
+        winner_lane_id: isWinner ? `${id}_l1` : null,
+        winner_strategy: isWinner ? "Direct Minimal Fix" : null,
+        winner_total_ms: isWinner ? 500 : null,
+        winner_exec_ms: isWinner ? 20 : null,
+        error_message: errorMsg,
+        demo_mode: false,
+        created_at: new Date().toISOString(),
+        finished_at: status === "completed" || status === "failed" ? new Date().toISOString() : null,
+        lanes: [
+          {
+            id: `${id}_l1`,
+            race_id: id,
+            lane_index: 0,
+            strategy_id: "direct-minimal",
+            strategy_label: "Direct Minimal Fix",
+            strategy_short: "Minimal",
+            temperature: 0.15,
+            sandbox_id: "sbx_1",
+            status: laneStatus,
+            attempt: 1,
+            max_attempts: 2,
+            infer_ms: 100,
+            exec_ms: 20,
+            total_ms: 500,
+            exit_code: laneStatus === "passed" ? 0 : 1,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            candidate_code: laneStatus === "passed" ? "x = 2\n" : null,
+            diff_text: null,
+            diff_additions: 0,
+            diff_deletions: 0,
+            stdout: "",
+            stderr: "",
+            logs: [],
+            error_message: laneErr,
+            is_winner: isWinner,
+            started_at: new Date().toISOString(),
+            finished_at: laneStatus === "passed" || laneStatus === "failed" ? new Date().toISOString() : null,
+          },
+        ],
+      });
+
+      // Leftover in-progress races simulating a crash before shutdown
+      db1.createRace(makeRace("race_booting", "booting", null, "queued", null));
+      db1.createRace(makeRace("race_racing", "racing", null, "thinking", null));
+      // One genuine completed win
+      db1.createRace(makeRace("race_pass", "completed", null, "passed", null, true));
+      // One genuine test failure (should count in leaderboard)
+      db1.createRace(
+        makeRace("race_real_fail", "failed", "All lanes failed to pass the test suite within 2 attempts", "failed", "Tests exited with code 1"),
+      );
+      // Infrastructure failures that must be excluded from strategy leaderboard stats
+      db1.createRace(
+        makeRace("race_429", "failed", "concurrency_limited (HTTP 429): Org limit reached", "failed", "concurrency_limited (HTTP 429): Org limit reached"),
+      );
+      db1.createRace(
+        makeRace("race_503", "failed", "node_unavailable (HTTP 503): No healthy nodes", "failed", "node_unavailable (HTTP 503): No healthy nodes"),
+      );
+      db1.close();
+
+      // Reopen DB -> startup recovery should automatically mark booting & racing races failed
+      const db2 = new ArenaDB(dbPath);
+      assert.equal(db2.recoveredInterruptedRaces, 2);
+
+      const recBoot = db2.getRace("race_booting");
+      assert.equal(recBoot?.status, "failed");
+      assert.equal(recBoot?.error_message, "Interrupted by server restart");
+      assert.ok(recBoot?.finished_at);
+      assert.equal(recBoot?.lanes[0].status, "failed");
+      assert.equal(recBoot?.lanes[0].error_message, "Interrupted by server restart");
+
+      const recRace = db2.getRace("race_racing");
+      assert.equal(recRace?.status, "failed");
+      assert.equal(recRace?.error_message, "Interrupted by server restart");
+
+      // Leaderboard must include ONLY race_pass (win) and race_real_fail (genuine failure) -> 2 races, 50% win/pass rate.
+      // race_booting (restarted), race_racing (restarted), race_429, and race_503 must ALL be excluded!
+      const stats = db2.getStats();
+      assert.equal(stats.strategies.length, 1);
+      assert.equal(stats.strategies[0].strategy_id, "direct-minimal");
+      assert.equal(stats.strategies[0].races, 2);
+      assert.equal(stats.strategies[0].passes, 1);
+      assert.equal(stats.strategies[0].wins, 1);
+      assert.equal(stats.strategies[0].win_rate, 50);
+      assert.equal(stats.strategies[0].pass_rate, 50);
+      db2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("verifies all 5 built-in presets fail initially and pass with their reference solutions", () => {
     for (const preset of PRESET_CHALLENGES) {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `arena-preset-${preset.id}-`));
@@ -352,12 +585,17 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3-fork-arena-test-"));
     const config = loadConfig({
       B3IQ_API_URL: mockUrl,
-      B3IQ_MODEL: "b3iq/default",
+      B3IQ_API_KEY: "your-b3iq-api-key-here",
+      B3IQ_MODEL: "b3os/default",
       DATA_DIR: tmpDataDir,
       DEMO_MODE: "0",
     });
     db = new ArenaDB(config.dbPath);
-    const client = new HttpB3IQClient(config);
+    const client = new HttpB3IQClient(config, {
+      maxRetries: 3,
+      retryBaseDelayMs: 5,
+      maxRetryDelayMs: 25,
+    });
     engine = new ForkArenaEngine(config, db, client);
     app = createApp({ config, db, engine });
   });
@@ -384,10 +622,16 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     const presetsJson = (await presetsRes.json()) as { presets: unknown[] };
     assert.equal(presetsJson.presets.length, 5);
 
+    const faviconRes = await app.request("/favicon.ico");
+    assert.ok(faviconRes.status === 204 || faviconRes.status === 200, `Expected 204/200 for /favicon.ico, got ${faviconRes.status}`);
+
     const htmlRes = await app.request("/");
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers.get("cache-control"), "private, no-cache");
     const html = await htmlRes.text();
+    assert.match(html, /rel="icon"/);
+    assert.match(html, /id="race-fallback-banner"/);
+    assert.match(html, /id="btn-new-race"/);
     assert.match(html, /href="\.\/b3iq-ui\.css"/);
     assert.match(html, /href="\.\/styles\.css"/);
     assert.match(html, /src="\.\/app\.js"/);
@@ -422,6 +666,11 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.doesNotMatch(js, /toFixed\([12]\)\}s`/);
     assert.match(js, /function parseLaneTestResults/);
     assert.match(js, /function resolveSandboxCounts/);
+    assert.match(js, /function syncRuntimePill/);
+    assert.match(js, /function syncLaunchControls/);
+    assert.match(js, /function mergePolledRace/);
+    assert.match(js, /function formatConciseLaneError/);
+    assert.match(js, /LANE_STATUS_RANK/);
   });
 
   it("executes a full 5x Firecracker fork race with retry-on-failure, SSE events, SQLite persistence, and 100% sandbox cleanup", async () => {
@@ -464,11 +713,13 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(race.lanes.length, 5);
     assert.equal(race.winner_strategy, "Algorithmic Rewrite");
 
-    // Verify base VM created with forkable: true and egress: deny
+    // Verify base VM created with forkable: true and egress: deny, and placeholder API key was NOT sent
     assert.equal(mock.state.createdSandboxes.length, 1);
     assert.equal(mock.state.createdSandboxes[0].body.template, "code-interpreter");
     assert.equal(mock.state.createdSandboxes[0].body.forkable, true);
     assert.deepEqual(mock.state.createdSandboxes[0].body.egress, { mode: "deny" });
+    const sandboxAuths = mock.state.authHeadersSeen.filter((h) => h.pathname === "/v1/sandboxes");
+    assert.ok(sandboxAuths.length > 0 && sandboxAuths.every((h) => h.authorization === undefined));
 
     // Verify 1 fork call with count = 5
     assert.equal(mock.state.forkRequests.length, 1);
@@ -594,6 +845,187 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     const { race: hydrated } = (await hydratedRes.json()) as { race: RaceRecord };
     assert.equal(hydrated.sandboxes_total, 6);
     assert.equal(hydrated.sandboxes_cleaned, 6);
+  });
+
+  it("retries 429/503 with Retry-After on base sandbox creation, never retries 400/403, and falls back to sequential_reuse when 0 fork slots remain", async () => {
+    mock.reset();
+    mock.state.failOnceStrategyMatch = null;
+
+    // 1. Verify HttpB3IQClient never retries 400 / 401 / 403 / 404
+    const directClient = new HttpB3IQClient(
+      { b3iqApiUrl: mockUrl, b3iqApiKey: "replace-me", inferTimeoutMs: 5000 },
+      { maxRetries: 3, retryBaseDelayMs: 5, maxRetryDelayMs: 25 },
+    );
+    for (const status of [400, 401, 403, 404]) {
+      mock.reset();
+      mock.state.createSandboxScript.push({
+        status,
+        body: { code: `err_${status}`, detail: `Non-retryable ${status}` },
+      });
+      await assert.rejects(
+        () =>
+          directClient.createSandbox({
+            template: "code-interpreter",
+            vcpu: 1,
+            memory_mib: 1024,
+            timeout_s: 60,
+            egress: { mode: "deny" },
+          }),
+        (err: unknown) => err instanceof B3IQError && err.status === status && err.code === `err_${status}`,
+      );
+      assert.equal(mock.state.createAttemptCount, 1, `HTTP ${status} must not be retried`);
+    }
+
+    // 2. Verify baseSandbox creation retries 429 + 503 and then race runs sequentially in baseSandbox when limit - current <= 0
+    mock.reset();
+    mock.state.failOnceStrategyMatch = null;
+    mock.state.createSandboxScript.push(
+      {
+        status: 429,
+        retryAfter: "0.01",
+        body: {
+          code: "concurrency_limited",
+          detail: "Org sandbox limit temporarily full",
+          limit: { id: "org_sandboxes", limit: 3, unit: "sandboxes", current: 3 },
+        },
+      },
+      {
+        status: 503,
+        body: { code: "node_unavailable", detail: "Transient node restart" },
+      },
+    );
+    mock.state.forkStructuredLimit = { id: "org_sandboxes", limit: 3, unit: "sandboxes", current: 3 };
+
+    const createRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Sequential Reuse Base VM Test",
+        language: "python",
+        source_code: "def buggy():\n    return 0\n",
+        test_code: "assert True\n",
+        fork_count: 5,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const { race: created } = (await createRes.json()) as { race: RaceRecord };
+    const finished = await engine.waitForRace(created.id);
+    assert.ok(finished);
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.fork_mode, "sequential_reuse");
+    assert.equal(
+      finished.fork_fallback_reason,
+      "Org sandbox limit reached — ran lanes sequentially in base microVM",
+    );
+    // Base sandbox took 3 attempts (429 -> 503 -> 201)
+    assert.equal(mock.state.createAttemptCount, 3);
+    assert.equal(mock.state.createdSandboxes.length, 1);
+    // Batch /fork was called once, failed fast on structured limit (0 free slots), and never spammed fork(1) 5 times
+    assert.equal(mock.state.forkRequests.length, 1);
+    assert.equal(finished.lanes.filter((l) => l.status === "passed").length, 5);
+    // Exactly 1 sandbox created and deleted (baseSandbox always cleaned up in finally)
+    assert.equal(finished.sandboxes_total, 1);
+    assert.equal(finished.sandboxes_cleaned, 1);
+    assert.equal(mock.state.deletedSandboxes.length, 1);
+    assert.equal(mock.state.deletedSandboxes[0], finished.base_sandbox_id);
+    assert.equal(engine.activeSandboxCount, 0);
+  });
+
+  it("cleans up all created child sandboxes with zero leaks when parallel_create partially fails", async () => {
+    mock.reset();
+    mock.state.forkStatusOverride = 501;
+    mock.state.failOnceStrategyMatch = null;
+    // Call 1: baseSandbox succeeds immediately
+    // Call 2: parallel child 1 fails immediately with 500
+    // Call 3 & 4: parallel children 2 & 3 succeed AFTER a delay (would have leaked under Promise.all!)
+    mock.state.createSandboxScript.push(
+      { status: 201 },
+      { status: 500, body: { code: "internal_error", detail: "Simulated child boot error" } },
+      { status: 201, delayMs: 35 },
+      { status: 201, delayMs: 45 },
+    );
+
+    const res = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Parallel Create Partial Failure Leak Guard",
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 3,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const { race: created } = (await res.json()) as { race: RaceRecord };
+    const finished = await engine.waitForRace(created.id);
+    assert.ok(finished);
+    assert.equal(finished.status, "failed");
+    // 1 base + 2 slow parallel children succeeded = 3 created, ALL 3 must be deleted!
+    assert.equal(mock.state.createdSandboxes.length, 3);
+    assert.equal(mock.state.deletedSandboxes.length, 3);
+    assert.equal(finished.sandboxes_total, 3);
+    assert.equal(finished.sandboxes_cleaned, 3);
+    assert.equal(engine.activeSandboxCount, 0);
+  });
+
+  it("enforces concurrent race lock with HTTP 409 Conflict and unlocks cleanly once finished", async () => {
+    mock.reset();
+    mock.state.failOnceStrategyMatch = null;
+    mock.state.createSandboxDelayMs = 60;
+
+    const firstRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "First Locked Race",
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 2,
+      }),
+    });
+    assert.equal(firstRes.status, 201);
+    const { race: firstRace } = (await firstRes.json()) as { race: RaceRecord };
+
+    // Overlapping race attempt while first race is still active must be rejected with 409 Conflict.
+    const secondRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Overlapping Race",
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 2,
+      }),
+    });
+    assert.equal(secondRes.status, 409);
+    const conflictBody = (await secondRes.json()) as { error: string; active_race_id: string };
+    assert.equal(conflictBody.error, "race_in_progress");
+    assert.equal(conflictBody.active_race_id, firstRace.id);
+
+    // Wait for first race to finish -> lock must be released for the next race.
+    const finishedFirst = await engine.waitForRace(firstRace.id);
+    assert.equal(finishedFirst?.status, "completed");
+
+    mock.state.createSandboxDelayMs = 0;
+    const thirdRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Subsequent Race After Lock Release",
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 2,
+      }),
+    });
+    assert.equal(thirdRes.status, 201);
+    const { race: thirdRace } = (await thirdRes.json()) as { race: RaceRecord };
+    const finishedThird = await engine.waitForRace(thirdRace.id);
+    assert.equal(finishedThird?.status, "completed");
+    assert.equal(engine.activeSandboxCount, 0);
   });
 
   it("passes every eval case in evals/cases.jsonl against POST /api/eval", async () => {
