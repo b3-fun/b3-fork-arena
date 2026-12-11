@@ -538,6 +538,9 @@ export class ForkArenaEngine {
         execMs: number | null;
       } | null = null;
 
+      // Cap simultaneous inference calls to 4 (the default per-org node limit) so 5-lane races never trip 429.
+      const inferSemaphore = new AsyncSemaphore(4);
+
       await Promise.all(
         race.lanes.map((lane, idx) =>
           this.#runLane({
@@ -546,6 +549,7 @@ export class ForkArenaEngine {
             strategy: strategies[idx],
             sandboxId: forkedSandboxes[idx]?.id ?? null,
             runWithEphemeralFork,
+            inferSemaphore,
             sourcePath,
             runtime,
             raceForkEnd: forkFinishedAt,
@@ -684,13 +688,14 @@ export class ForkArenaEngine {
     strategy: ReturnType<typeof selectStrategies>[number];
     sandboxId: string | null;
     runWithEphemeralFork: (<T>(lane: LaneRecord, fn: (ephemeralSandboxId: string) => Promise<T>) => Promise<T>) | null;
+    inferSemaphore: AsyncSemaphore;
     sourcePath: string;
     runtime: ReturnType<typeof runtimeSpecForLanguage>;
     raceForkEnd: number;
     signal: AbortSignal;
     claimWin: (totalMs: number, execMs: number | null) => boolean;
   }): Promise<void> {
-    const { race, lane, strategy, sandboxId, runWithEphemeralFork, sourcePath, runtime, raceForkEnd, signal, claimWin } = ctx;
+    const { race, lane, strategy, sandboxId, runWithEphemeralFork, inferSemaphore, sourcePath, runtime, raceForkEnd, signal, claimWin } = ctx;
 
     const appendLog = (stream: LaneLogEntry["stream"], text: string) => {
       if (!text) return;
@@ -769,13 +774,19 @@ export class ForkArenaEngine {
           `Attempt ${attempt}/${MAX_ATTEMPTS}: requesting patch from ${race.model} (T=${strategy.temperature})...`,
         );
 
-        const completion = await this.#b3iq.chatCompletion({
-          model: race.model,
-          messages,
-          temperature: strategy.temperature,
-          max_tokens: 3072,
-          signal,
-        });
+        await inferSemaphore.acquire(signal);
+        let completion;
+        try {
+          completion = await this.#b3iq.chatCompletion({
+            model: race.model,
+            messages,
+            temperature: strategy.temperature,
+            max_tokens: 3072,
+            signal,
+          });
+        } finally {
+          inferSemaphore.release();
+        }
 
         totalInferMs = roundMs(totalInferMs + completion.duration_ms);
         if (completion.prompt_tokens !== null) promptTokens += completion.prompt_tokens;
