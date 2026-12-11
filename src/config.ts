@@ -48,7 +48,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     model,
     sandboxTemplate: env.SANDBOX_TEMPLATE?.trim() || "code-interpreter",
     sandboxVcpu: parsePositiveInt(env.SANDBOX_VCPU, 1),
-    sandboxMemoryMib: parsePositiveInt(env.SANDBOX_MEMORY_MIB, 512),
+    sandboxMemoryMib: parsePositiveInt(env.SANDBOX_MEMORY_MIB, 1024),
     sandboxTimeoutS: parsePositiveInt(env.SANDBOX_TIMEOUT_S, 300),
     execTimeoutMs: parsePositiveInt(env.EXEC_TIMEOUT_MS, 25_000),
     inferTimeoutMs: parsePositiveInt(env.INFER_TIMEOUT_MS, 90_000),
