@@ -273,6 +273,8 @@ export class ForkArenaEngine {
     const sourcePath = `${WORKSPACE_DIR}/${runtime.sourceFilename}`;
     const testPath = `${WORKSPACE_DIR}/${runtime.testFilename}`;
     const createdSandboxIds: string[] = [];
+    let waveTotalCount = 0;
+    let waveCleanedCount = 0;
 
     const metadataBase: Record<string, string> = {
       "arena.race": race.id,
@@ -494,6 +496,7 @@ export class ForkArenaEngine {
               );
               const sbx = forked.sandboxes[0];
               ephemeralId = sbx.id;
+              waveTotalCount += 1;
               this.#activeSandboxes.add(ephemeralId);
               lane.sandbox_id = ephemeralId;
               this.#db.updateLane(lane.id, { sandbox_id: ephemeralId });
@@ -518,6 +521,7 @@ export class ForkArenaEngine {
               if (ephemeralId) {
                 try {
                   await this.#b3iq.deleteSandbox(ephemeralId);
+                  waveCleanedCount += 1;
                 } catch {
                   // best-effort teardown
                 } finally {
@@ -627,8 +631,8 @@ export class ForkArenaEngine {
       const cleanupMs = roundMs(performance.now() - cleanupStart);
       this.#db.updateRace(race.id, {
         cleanup_ms: cleanupMs,
-        sandboxes_total: createdSandboxIds.length,
-        sandboxes_cleaned: cleanedCount,
+        sandboxes_total: createdSandboxIds.length + waveTotalCount,
+        sandboxes_cleaned: cleanedCount + waveCleanedCount,
       });
 
       const finalRace = this.#db.getRace(race.id);

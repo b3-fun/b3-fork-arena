@@ -432,11 +432,14 @@ function renderRace(race) {
   } else {
     els.kpiForkMode.textContent = "COW FORK";
     els.kpiForkMode.className = "mode-tag";
-    const ratio =
-      race.boot_ms && race.fork_ms && race.fork_ms > 0
-        ? `${((race.boot_ms * race.fork_count) / race.fork_ms).toFixed(1)}x faster than ${race.fork_count} cold boots`
-        : "Copy-on-write memory + disk clone";
-    els.kpiForkSub.textContent = ratio;
+    const coldSpeedup =
+      race.boot_ms && race.fork_ms && race.fork_ms > 0 && race.boot_ms >= 200
+        ? (race.boot_ms * race.fork_count) / race.fork_ms
+        : null;
+    els.kpiForkSub.textContent =
+      coldSpeedup && coldSpeedup >= 1.5
+        ? `${coldSpeedup.toFixed(1)}x faster than ${race.fork_count} cold boots`
+        : "Copy-on-write memory + disk clone · 0s install";
   }
 
   els.btnTimingDrawer.hidden = !(Array.isArray(race.fork_timing) && race.fork_timing.length > 0);
