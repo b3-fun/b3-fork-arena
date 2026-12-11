@@ -1,4 +1,4 @@
-/* B3IQ Fork Arena — True B3IQ v3 Dashboard Design System */
+/* B3IQ Fork Arena — B3IQ v4 Minimalist Control-Harmony Stylesheet */
 
 :root {
   --bg-terminal: var(--app-sbg);
@@ -108,7 +108,7 @@ h3 {
   display: none;
 }
 
-/* Topbar — quiet, seamless light zinc chrome */
+/* ── Topbar (Unified 52px chrome, 32px controls) ──────────────────────────── */
 .topbar {
   position: sticky;
   top: 0;
@@ -120,60 +120,34 @@ h3 {
 .topbar-inner {
   max-width: 1580px;
   margin: 0 auto;
-  padding: 8px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
 }
 
 .brand {
-  display: flex;
-  align-items: center;
   gap: 10px;
 }
 
-.brand-text {
-  display: flex;
-  align-items: baseline;
-  gap: 9px;
-  flex-wrap: wrap;
-}
-
-.brand-text h1 {
-  font-size: 16px;
+.brand h1 {
+  font-size: 15.5px;
   font-weight: 700;
   line-height: 1.2;
   letter-spacing: -0.02em;
   color: var(--app-ptext);
-}
-
-.brand-sub {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--app-stext);
-}
-
-.topbar-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  white-space: nowrap;
 }
 
 .b3-live-dot.is-warn {
   background: var(--hp4-warm);
-  box-shadow: 0 0 0 2px var(--hp4-warm-soft);
+  box-shadow: 0 0 0 3px var(--hp4-warm-soft);
 }
 
 .b3-live-dot.is-error {
   background: var(--hp4-red-500);
-  box-shadow: 0 0 0 2px var(--hp4-danger-soft);
+  box-shadow: 0 0 0 3px var(--hp4-danger-soft);
 }
 
 .b3-live-dot.is-brand {
   background: var(--hp4-accent);
-  box-shadow: 0 0 0 2px var(--hp4-accent-soft);
+  box-shadow: 0 0 0 3px var(--hp4-accent-soft);
   animation: pulse-dot 1.2s ease-in-out infinite;
 }
 
@@ -182,26 +156,13 @@ h3 {
   50% { opacity: 0.35; }
 }
 
-.count-chip {
-  font-family: var(--b3-font-sans);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--app-alpha-black-05);
-  color: var(--app-stext);
+.b3-status-inline[data-tone="brand"] .b3-live-dot {
+  background: var(--hp4-accent);
+  box-shadow: 0 0 0 3px var(--hp4-accent-soft);
+  animation: pulse-dot 1.2s ease-in-out infinite;
 }
 
-.kbd-hint {
-  font-family: var(--b3-font-mono);
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgb(255 255 255 / 0.18);
-  color: rgb(255 255 255 / 0.94);
-}
-
-/* Main Workspace */
+/* ── Main Workspace ───────────────────────────────────────────────────────── */
 .workspace {
   max-width: 1580px;
   margin: 0 auto;
@@ -211,56 +172,34 @@ h3 {
   gap: 10px;
 }
 
-/* Unified 4-Column Telemetry Strip */
+/* ── Unified 4-Column Telemetry Strip (Zero corner clutter) ───────────────── */
 .kpi-strip {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   grid-auto-flow: initial;
 }
 
 .kpi-strip > * {
-  padding: 12px 16px;
+  padding: 13px 18px;
 }
 
 .kpi-tile {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-}
-
-.kpi-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 20px;
-}
-
-.kpi-meta {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--app-ttext);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.kpi-meta.mono {
-  font-size: 11px;
 }
 
 .kpi-unit {
   font-family: var(--b3-font-sans);
   font-size: 14px;
   font-weight: 500;
-  margin-left: 0;
   letter-spacing: 0;
   color: var(--app-stext);
 }
 
 .kpi-value-text {
-  font-size: 23px;
-  line-height: 34px;
+  font-size: 22px;
+  line-height: 32px;
   letter-spacing: -0.025em;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -274,122 +213,47 @@ h3 {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-height: 22px;
-  display: flex;
-  align-items: center;
 }
 
-.kpi-sub-row {
-  gap: 7px;
-}
-
-.kpi-sub-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Single-line ink .ov-link (replaces broken 2-line blue underline link) */
-.ov-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--app-stext);
-  font-family: var(--b3-font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: color var(--hp4-duration-hover) ease;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .ov-link:hover {
-    color: var(--app-ptext);
-  }
-}
-
-.ov-link:focus-visible {
-  outline: 2px solid var(--hp4-accent);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
-
-/* OvCard + OvPanelHead Adjustments */
-.panel-head-title {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.panel-head-sub {
-  font-size: 12.5px;
-  font-weight: 400;
-  color: var(--app-stext);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.panel-actions,
-.pit-toolbar,
-.diff-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.deck-panel > .b3-panel-head,
-.pit-panel > .b3-panel-head {
-  padding: 9px 14px;
-}
-
-.deck-body {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 10px 14px 12px;
-}
-
-.pit-body {
+/* ── Streamlined Benchmark Challenge Card (2 sleek rows) ──────────────────── */
+.deck-card {
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 8px 10px 10px;
 }
 
-.diff-body,
-.leaderboard-body {
+.deck-row-top {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.races-body {
-  padding: 6px 8px 8px;
-}
-
-/* Preset Selector Bar — all 5 chips cleanly on one row, ink active state */
 .preset-bar {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.deck-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .preset-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 32px;
+  gap: 6px;
+  height: var(--b3-ctrl-h-sm);
+  min-height: var(--b3-ctrl-h-sm);
   padding: 0 11px;
-  border-radius: 8px;
+  border-radius: var(--b3-ctrl-radius);
   border: 0;
   background: var(--app-raised-bg);
   color: var(--app-ptext);
@@ -397,6 +261,7 @@ h3 {
   font-family: var(--b3-font-sans);
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -413,7 +278,7 @@ h3 {
 }
 
 .preset-pill:active {
-  transform: scale(0.98);
+  transform: scale(0.96);
 }
 
 .preset-pill:focus-visible {
@@ -432,66 +297,86 @@ h3 {
   font-family: var(--b3-font-mono);
   font-size: 10px;
   font-weight: 600;
-  padding: 1px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
   background: var(--app-tbg);
   color: var(--app-stext);
 }
 
 .preset-pill[aria-selected="true"] .lang-chip {
-  background: rgb(255 255 255 / 0.16);
+  background: rgb(255 255 255 / 0.18);
   color: var(--app-pbg);
 }
 
 :root[data-theme="dark"] .preset-pill[aria-selected="true"] .lang-chip {
-  background: rgb(0 0 0 / 0.22);
+  background: rgb(0 0 0 / 0.24);
   color: var(--app-pbg);
+}
+
+.race-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.deck-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: var(--b3-ctrl-h);
 }
 
 .preset-description {
   margin: 0;
+  flex: 1;
+  min-width: 0;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--app-stext);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* Race Controls Form — baseline-aligned 36px controls */
-.race-controls {
+.deck-launch-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Collapsible Code Editor Drawer */
+.editor-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--app-sborder);
+}
+
+.editor-meta-row {
   display: grid;
-  grid-template-columns: minmax(220px, 1.4fr) minmax(185px, 0.8fr) auto auto;
-  gap: 12px;
+  grid-template-columns: minmax(220px, 1.5fr) minmax(200px, 0.75fr);
+  gap: 10px;
   align-items: end;
 }
 
 .control-group {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 
 .control-input {
   width: 100%;
-  height: 36px;
   padding: 0 11px;
-  font-size: 13.5px;
-  line-height: 36px;
-}
-
-.fork-seg {
-  height: 36px;
-  padding: 3px;
-  align-items: stretch;
-}
-
-.fork-seg > button {
-  min-height: 30px;
-  padding: 0 12px;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .inline-alert {
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 8px;
   background: var(--hp4-danger-soft);
   box-shadow: inset 0 0 0 1px var(--hp4-danger-line);
@@ -500,11 +385,10 @@ h3 {
   font-family: var(--b3-font-mono);
 }
 
-/* Code Editors */
 .editor-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
 .editor-pane {
@@ -531,7 +415,7 @@ h3 {
 
 .code-editor {
   width: 100%;
-  min-height: 220px;
+  min-height: 210px;
   padding: 12px;
   border: 0;
   resize: vertical;
@@ -547,12 +431,60 @@ h3 {
   outline: none;
 }
 
-/* 5-Lane Racing Pit Wall Grid — Zero top stripes, identical header heights, fits 5 lanes cleanly at 1280px */
+/* ── Panel Headers & Toolbars ─────────────────────────────────────────────── */
+.panel-head-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.panel-head-sub {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--app-stext);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pit-toolbar,
+.diff-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pit-panel > .b3-panel-head {
+  padding: 9px 14px;
+}
+
+.pit-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 10px;
+}
+
+.diff-body,
+.leaderboard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.races-body {
+  padding: 6px 8px 8px;
+}
+
+/* ── 5-Lane Racing Grid (Ultra-scannable at 1280×800) ─────────────────────── */
 .lane-grid {
   display: grid;
   grid-template-columns: repeat(var(--lanes, 5), minmax(0, 1fr));
   gap: 8px;
-  padding: 2px 2px 4px;
+  padding: 2px;
 }
 
 @media (max-width: 1120px) {
@@ -567,7 +499,7 @@ h3 {
   display: flex;
   flex-direction: column;
   border: 0;
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--ov-card);
   box-shadow: var(--ov-panel-ring);
   overflow: hidden;
@@ -575,16 +507,15 @@ h3 {
   transition: box-shadow 180ms var(--hp4-ease);
 }
 
-/* Winning P1 lane highlighted purely with a crisp brand outside ring — zero top banner */
 .lane-col.is-winner {
   box-shadow: 0 0 0 1.5px var(--hp4-accent), var(--hp4-elevation-xs);
 }
 
 .lane-head {
-  padding: 8px 10px 7px;
+  padding: 10px 11px 9px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   border-bottom: 1px solid var(--app-sborder);
   background: var(--ov-card);
 }
@@ -593,106 +524,67 @@ h3 {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 6px;
   min-height: 22px;
 }
 
 .lane-num {
   font-family: var(--b3-font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--app-stext);
+  color: var(--app-ttext);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .lane-title {
   font-size: 14px;
   font-weight: 600;
-  line-height: 20px;
+  line-height: 19px;
+  letter-spacing: -0.014em;
   color: var(--app-ptext);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.lane-sbx {
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--app-stext);
+.lane-metric-line {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.lane-sbx-id {
-  font-family: var(--b3-font-mono);
-  font-size: 11px;
-  color: var(--app-ttext);
+  gap: 5px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--app-stext);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-/* Telemetry Mini-Strip inside each lane */
-.lane-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-bottom: 1px solid var(--app-sborder);
-  background: var(--ov-panel);
-}
-
-.lane-metric {
-  padding: 5px 7px;
-  border-right: 1px solid var(--app-sborder);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.lane-metric:last-child {
-  border-right: 0;
-}
-
-.lane-metric-k {
-  font-family: var(--b3-font-sans);
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--app-stext);
-}
-
-.lane-metric-v {
-  font-family: var(--b3-font-sans);
-  font-size: 12px;
+.lane-metric-primary {
   font-weight: 600;
   color: var(--app-ptext);
-  white-space: nowrap;
 }
 
-/* Compact Test Check List & Raw Log Terminal — unclipped at 1280×800 */
+.lane-dot-sep {
+  color: var(--app-ttext);
+}
+
+/* Clean Test Check Area (Zero summary bar / Raw link noise on card face) */
 .lane-terminal {
   flex: 1;
-  min-height: 112px;
-  max-height: 164px;
+  min-height: 104px;
+  max-height: 148px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   overflow: hidden;
   background: var(--bg-terminal);
   color: var(--term-fg);
-  font-family: var(--b3-font-mono);
-  font-size: 10.5px;
-  line-height: 1.4;
 }
 
 .term-checks {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 7px 8px 5px;
+  gap: 4px;
+  padding: 9px 11px;
   overflow-y: auto;
   min-height: 0;
 }
@@ -700,9 +592,9 @@ h3 {
 .term-check-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  line-height: 17px;
+  line-height: 18px;
 }
 
 .term-check-ico {
@@ -721,9 +613,9 @@ h3 {
 
 .term-check-name {
   font-family: var(--b3-font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.008em;
   color: var(--app-ptext);
   white-space: nowrap;
   overflow: hidden;
@@ -738,87 +630,30 @@ h3 {
 
 .term-error-note {
   margin-top: 2px;
-  padding: 2px 5px;
-  border-radius: 4px;
+  padding: 3px 6px;
+  border-radius: 5px;
   background: var(--hp4-danger-soft);
   color: var(--hp4-danger);
   font-family: var(--b3-font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
   line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.term-summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 8px 5px;
-  border-top: 1px solid var(--app-sborder);
-  background: var(--ov-panel);
-  flex-shrink: 0;
-}
-
-.term-summary-text {
-  font-family: var(--b3-font-sans);
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--app-stext);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.term-summary-text.is-pass {
-  color: var(--hp4-live-text);
-}
-
-.term-summary-text.is-fail {
-  color: var(--hp4-danger);
-}
-
-.term-raw-toggle {
-  border: 0;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--app-alpha-black-05);
-  color: var(--app-stext);
-  font-family: var(--b3-font-sans);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 16px;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color var(--hp4-duration-hover) ease, color var(--hp4-duration-hover) ease;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .term-raw-toggle:hover {
-    background: var(--app-alpha-black-10);
-    color: var(--app-ptext);
-  }
-}
-
-.term-raw-toggle:focus-visible {
-  outline: 2px solid var(--hp4-accent);
-  outline-offset: 1px;
-}
-
 .term-raw-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 7px 8px;
+  padding: 9px 11px;
   overflow-x: hidden;
   overflow-y: auto;
   min-height: 0;
   flex: 1;
-}
-
-.term-raw-list.is-scrollable {
-  max-height: 130px;
+  font-family: var(--b3-font-mono);
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .term-line {
@@ -829,7 +664,14 @@ h3 {
 }
 
 .term-system {
+  font-family: var(--b3-font-sans);
+  font-size: 12px;
   color: var(--term-sys);
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .term-stdout {
@@ -860,7 +702,7 @@ h3 {
 }
 
 .lane-footer {
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-top: 1px solid var(--app-sborder);
   background: var(--ov-card);
   display: flex;
@@ -871,7 +713,7 @@ h3 {
 
 .diff-stat-chip {
   font-family: var(--b3-font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   display: inline-flex;
   gap: 5px;
   font-weight: 600;
@@ -887,10 +729,11 @@ h3 {
 
 .lane-actions {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  gap: 5px;
 }
 
-/* Diff Section */
+/* ── Diff Section ─────────────────────────────────────────────────────────── */
 .diff-lane-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -901,9 +744,10 @@ h3 {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 32px;
+  height: var(--b3-ctrl-h-sm);
+  min-height: var(--b3-ctrl-h-sm);
   padding: 0 11px;
-  border-radius: 8px;
+  border-radius: var(--b3-ctrl-radius);
   border: 0;
   background: var(--app-raised-bg);
   box-shadow: 0 0 0 1px var(--app-sborder), var(--hp4-elevation-xs);
@@ -912,11 +756,19 @@ h3 {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform var(--hp4-duration-press) var(--hp4-ease);
+  transition:
+    background-color var(--hp4-duration-hover) ease,
+    color var(--hp4-duration-hover) ease,
+    transform var(--hp4-duration-press) var(--hp4-ease);
 }
 
 .diff-tab:active {
-  transform: scale(0.98);
+  transform: scale(0.96);
+}
+
+.diff-tab:focus-visible {
+  outline: 2px solid var(--hp4-accent);
+  outline-offset: 2px;
 }
 
 .diff-tab[aria-selected="true"] {
@@ -940,15 +792,29 @@ h3 {
   color: var(--app-pbg);
 }
 
-.diff-meta-strip {
+:root[data-theme="dark"] .diff-tab[aria-selected="true"] .tab-badge {
+  background: rgb(0 0 0 / 0.24);
+  color: var(--app-pbg);
+}
+
+.diff-meta-strip,
+.dialog-meta-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  align-items: center;
+  gap: 14px;
   font-size: 12.5px;
   color: var(--app-stext);
 }
 
-.diff-meta-strip strong {
+.dialog-meta-strip {
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--app-sborder);
+  background: var(--ov-card);
+}
+
+.diff-meta-strip strong,
+.dialog-meta-strip strong {
   color: var(--app-ptext);
   font-weight: 600;
 }
@@ -962,6 +828,21 @@ h3 {
   font-family: var(--b3-font-mono);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.modal-raw-logs {
+  padding: 12px 14px;
+  margin: 0;
+  font-family: var(--b3-font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--term-fg);
+}
+
+.modal-raw-line {
+  display: block;
 }
 
 .diff-table {
@@ -1025,11 +906,11 @@ h3 {
   color: var(--app-stext);
 }
 
-/* History & Leaderboard Section */
+/* ── History & Leaderboard Section ────────────────────────────────────────── */
 .history-layout {
   display: grid;
   grid-template-columns: minmax(320px, 0.85fr) minmax(0, 1.55fr);
-  gap: 14px;
+  gap: 12px;
   align-items: start;
 }
 
@@ -1222,7 +1103,7 @@ h3 {
   .races-table td:nth-child(7)::before { content: var(--label-7); color: var(--app-stext); font-size: 12px; }
 }
 
-/* Native Modal Dialogs */
+/* ── Native Modal Dialogs ─────────────────────────────────────────────────── */
 dialog.arena-dialog {
   padding: 0;
   border: 0;
@@ -1235,7 +1116,7 @@ dialog.arena-dialog {
 }
 
 dialog.arena-dialog-sm {
-  width: min(540px, 94vw);
+  width: min(560px, 94vw);
 }
 
 dialog.arena-dialog[open] {
@@ -1289,6 +1170,26 @@ dialog.arena-dialog::backdrop {
   flex: 1;
 }
 
+.telemetry-summary-strip {
+  margin-bottom: 16px;
+}
+
+.telemetry-summary-cell {
+  padding: 10px 12px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.telemetry-summary-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--app-ptext);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .timing-list {
   display: flex;
   flex-direction: column;
@@ -1337,12 +1238,9 @@ dialog.arena-dialog::backdrop {
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.12), var(--hp4-elevation-lg);
 }
 
-/* Responsive Breakpoints */
+/* ── Responsive Breakpoints ───────────────────────────────────────────────── */
 @media (max-width: 1180px) {
   .kpi-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .race-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .history-layout {
@@ -1350,15 +1248,25 @@ dialog.arena-dialog::backdrop {
   }
 }
 
-@media (max-width: 780px) {
-  .topbar-inner {
-    padding: 10px 14px;
+@media (max-width: 860px) {
+  .deck-action-bar {
+    flex-direction: column;
+    align-items: stretch;
   }
+  .preset-description {
+    white-space: normal;
+  }
+  .deck-launch-group {
+    justify-content: space-between;
+  }
+}
+
+@media (max-width: 780px) {
   .workspace {
-    padding: 14px 14px 44px;
+    padding: 12px 14px 44px;
   }
   .kpi-strip,
-  .race-controls,
+  .editor-meta-row,
   .editor-grid,
   .split-diff-grid,
   .lane-grid {
