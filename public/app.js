@@ -253,7 +253,12 @@ async function loadInitialData() {
     selectPreset(state.presets[0].id);
   }
   renderIdleLanes();
-  await loadHistory();
+  const races = await loadHistory();
+  const latestCompleted = races.find((r) => r.status === "completed");
+  if (latestCompleted && !state.currentRace) {
+    setEditorsCollapsed(true);
+    await loadRaceById(latestCompleted.id, { scroll: false });
+  }
 }
 
 // ---------------- Presets & Editor Deck ----------------
@@ -843,6 +848,10 @@ function closeActiveStream() {
     state.eventSource.close();
     state.eventSource = null;
   }
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
 }
 
 async function launchRace(event) {
@@ -1030,6 +1039,26 @@ function attachRaceStream(raceId) {
       closeActiveStream();
     }
   };
+
+  // Lightweight polling fallback guarantees real-time pit-wall updates even through SSE-buffering proxies.
+  state.pollTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.race) return;
+      if (data.race.winner_lane_id && !state.activeDiffLaneId) {
+        state.activeDiffLaneId = data.race.winner_lane_id;
+      }
+      renderRace(data.race);
+      if (data.race.status === "completed" || data.race.status === "failed") {
+        closeActiveStream();
+        void loadHistory();
+      }
+    } catch {
+      // ignore transient poll failures while SSE is active
+    }
+  }, 450);
 }
 
 // ---------------- History & Strategy Leaderboard ----------------
@@ -1044,8 +1073,10 @@ async function loadHistory() {
     renderStats(stats);
     renderStrategyChart(stats.strategies || []);
     renderHistoryTable(races);
+    return races;
   } catch {
     // Keep existing UI state on transient refresh errors.
+    return [];
   }
 }
 
@@ -1133,7 +1164,8 @@ function renderHistoryTable(races) {
     .join("");
 }
 
-async function loadRaceById(raceId) {
+async function loadRaceById(raceId, options = {}) {
+  const shouldScroll = options.scroll !== false;
   closeActiveStream();
   try {
     const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
@@ -1147,7 +1179,9 @@ async function loadRaceById(raceId) {
     if (["booting", "forking", "racing"].includes(data.race.status)) {
       attachRaceStream(data.race.id);
     }
-    document.getElementById("pit-wall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (shouldScroll) {
+      document.getElementById("pit-wall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   } catch {
     showToast("Failed to fetch race details");
   }
