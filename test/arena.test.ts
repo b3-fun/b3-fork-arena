@@ -383,6 +383,18 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(kitCssRes.status, 200);
     assert.match(kitCssRes.headers.get("content-type") ?? "", /text\/css/);
 
+    const manropeRes = await app.request("/manrope.woff2");
+    assert.equal(manropeRes.status, 200);
+    assert.match(manropeRes.headers.get("content-type") ?? "", /font\/woff2/);
+    const manropeBytes = new Uint8Array(await manropeRes.arrayBuffer());
+    assert.equal(Buffer.from(manropeBytes.subarray(0, 4)).toString("ascii"), "wOF2");
+
+    const geistRes = await app.request("/geist-mono.woff2");
+    assert.equal(geistRes.status, 200);
+    assert.match(geistRes.headers.get("content-type") ?? "", /font\/woff2/);
+    const geistBytes = new Uint8Array(await geistRes.arrayBuffer());
+    assert.equal(Buffer.from(geistBytes.subarray(0, 4)).toString("ascii"), "wOF2");
+
     const cssRes = await app.request("/styles.css");
     assert.equal(cssRes.status, 200);
     const jsRes = await app.request("/app.js");

@@ -34,32 +34,40 @@
             </svg>
           </span>
           <div class="brand-text">
-            <span class="eyebrow">B3IQ FIRECRACKER TELEMETRY</span>
             <h1>Fork Arena</h1>
+            <span class="brand-sub">Firecracker speculative solver</span>
           </div>
         </div>
 
         <div class="topbar-meta">
-          <span id="runtime-pill" class="status-pill status-neutral" title="B3IQ node connection status">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span id="runtime-label">Connecting...</span>
+          <span id="runtime-pill" class="b3-pill" data-tone="quiet" title="Sandbox runtime status">
+            <span id="runtime-dot" class="b3-live-dot" aria-hidden="true"></span>
+            <span id="runtime-label">Connecting…</span>
           </span>
 
           <button
             type="button"
             id="btn-history-jump"
-            class="btn btn-ghost btn-compact"
+            class="b3-btn b3-btn-raised"
+            data-size="sm"
             title="Jump to strategy leaderboard and race history (H)"
           >
-            History <span id="history-count-badge" class="mono-badge">0</span>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.75" />
+              <path d="M8 4.75V8l2.25 1.5" />
+            </svg>
+            <span>History</span>
+            <span id="history-count-badge" class="count-chip tabular-nums">0</span>
           </button>
 
           <button
             type="button"
             id="btn-theme-toggle"
-            class="btn btn-ghost btn-icon"
+            class="b3-btn b3-btn-raised"
+            data-size="sm"
+            data-icon
             aria-label="Toggle color theme"
-            title="Switch between dark and light theme"
+            title="Switch between light and dark theme"
           >
             <svg class="icon-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.6" />
@@ -76,223 +84,276 @@
     </header>
 
     <main class="workspace">
-      <!-- F1 Pit Wall KPI Telemetry Ribbon -->
-      <section class="kpi-ribbon" aria-label="Race telemetry metrics">
+      <!-- Unified 4-Column Telemetry Strip -->
+      <section class="b3-strip kpi-strip" aria-label="Race telemetry metrics">
         <div class="kpi-tile">
           <div class="kpi-head">
-            <span class="eyebrow">BASE MICROVM BOOT</span>
-            <span id="kpi-base-id" class="mono-subtle">standby</span>
+            <span class="b3-label">Base microVM boot</span>
+            <span id="kpi-base-id" class="kpi-meta mono">Standby</span>
           </div>
-          <div class="kpi-value tabular-nums" id="kpi-boot-ms">--<span class="kpi-unit">ms</span></div>
-          <div class="kpi-sub tabular-nums" id="kpi-seed-sub">1 base VM · egress deny · 0 secrets</div>
-        </div>
-
-        <div class="kpi-tile kpi-tile-primary">
-          <div class="kpi-head">
-            <span class="eyebrow" id="kpi-fork-heading">5x FIRECRACKER FORK</span>
-            <span id="kpi-fork-mode" class="mode-tag">COW FORK</span>
-          </div>
-          <div class="kpi-value tabular-nums" id="kpi-fork-ms">--<span class="kpi-unit">ms</span></div>
-          <div class="kpi-sub">
-            <span id="kpi-fork-sub">Copy-on-write memory + disk clone</span>
-            <button type="button" id="btn-timing-drawer" class="inline-link" hidden>Server-Timing</button>
-          </div>
+          <div class="b3-kpi" id="kpi-boot-ms">--<span class="kpi-unit">ms</span></div>
+          <div class="kpi-sub" id="kpi-seed-sub">1 base VM · egress deny</div>
         </div>
 
         <div class="kpi-tile">
           <div class="kpi-head">
-            <span class="eyebrow">ACTIVE MICROVMS</span>
-            <span id="kpi-vm-badge" class="mono-subtle">idle</span>
+            <span class="b3-label" id="kpi-fork-heading">5× Firecracker fork</span>
+            <button type="button" id="btn-timing-drawer" class="ov-link" hidden>
+              Server-Timing <span aria-hidden="true">›</span>
+            </button>
           </div>
-          <div class="kpi-value tabular-nums" id="kpi-active-vms">0</div>
-          <div class="kpi-sub tabular-nums" id="kpi-cleanup-sub">Guaranteed automatic teardown</div>
+          <div class="b3-kpi" id="kpi-fork-ms">--<span class="kpi-unit">ms</span></div>
+          <div class="kpi-sub kpi-sub-row">
+            <span id="kpi-fork-mode" class="b3-pill" data-tone="brand">COW fork</span>
+            <span id="kpi-fork-sub" class="kpi-sub-text">Copy-on-write clone</span>
+          </div>
         </div>
 
         <div class="kpi-tile">
           <div class="kpi-head">
-            <span class="eyebrow">WINNING STRATEGY</span>
-            <span id="kpi-win-attempt" class="mono-subtle">--</span>
+            <span class="b3-label">Active microVMs</span>
+            <span id="kpi-vm-badge" class="kpi-meta">Idle</span>
           </div>
-          <div class="kpi-value kpi-value-text" id="kpi-winner-name">Standby</div>
-          <div class="kpi-sub tabular-nums" id="kpi-winner-sub">Fastest lane with exit code 0 wins</div>
+          <div class="b3-kpi" id="kpi-active-vms">0</div>
+          <div class="kpi-sub" id="kpi-cleanup-sub">Automatic teardown</div>
+        </div>
+
+        <div class="kpi-tile">
+          <div class="kpi-head">
+            <span class="b3-label">Winning strategy</span>
+            <span id="kpi-win-attempt" class="kpi-meta">--</span>
+          </div>
+          <div class="b3-kpi kpi-value-text" id="kpi-winner-name">Standby</div>
+          <div class="kpi-sub" id="kpi-winner-sub">Fastest passing lane wins</div>
         </div>
       </section>
 
-      <!-- Challenge Configuration Deck -->
-      <section class="panel deck-panel" aria-labelledby="deck-heading">
-        <div class="panel-header">
-          <div class="panel-title-group">
-            <span class="eyebrow">CHALLENGE BENCHMARK</span>
-            <h2 id="deck-heading">Select a failing benchmark or paste your own code + test suite</h2>
+      <!-- Challenge Configuration Deck (OvCard + OvPanelHead) -->
+      <section class="b3-card deck-panel" data-kind="box" aria-labelledby="deck-heading">
+        <div class="b3-panel-head">
+          <div class="panel-head-title">
+            <h2 id="deck-heading" class="b3-heading">Benchmark challenge</h2>
+            <span class="panel-head-sub">Pick a failing benchmark or paste custom code and tests</span>
           </div>
           <div class="panel-actions">
-            <button type="button" id="btn-toggle-editors" class="btn btn-ghost btn-compact" aria-expanded="true" aria-controls="editor-grid">
-              Collapse editors
+            <button
+              type="button"
+              id="btn-toggle-editors"
+              class="b3-btn b3-btn-raised"
+              data-size="sm"
+              aria-expanded="true"
+              aria-controls="editor-grid"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" />
+              </svg>
+              <span id="btn-toggle-editors-label">Hide editors</span>
             </button>
-            <button type="button" id="btn-reset-preset" class="btn btn-ghost btn-compact" title="Restore original buggy code for active preset">
-              Reset code
+            <button
+              type="button"
+              id="btn-reset-preset"
+              class="b3-btn b3-btn-raised"
+              data-size="sm"
+              title="Restore original buggy code for active preset"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6.5A5.25 5.25 0 1 1 3.75 11M3 3v3.5h3.5" />
+              </svg>
+              <span>Reset code</span>
             </button>
           </div>
         </div>
 
-        <div id="preset-bar" class="preset-bar" role="tablist" aria-label="Benchmark presets"></div>
-        <p id="preset-description" class="preset-description"></p>
+        <div class="b3-card-body deck-body">
+          <div id="preset-bar" class="preset-bar" role="tablist" aria-label="Benchmark presets"></div>
+          <p id="preset-description" class="preset-description"></p>
 
-        <form id="race-form" class="race-controls" novalidate>
-          <div class="control-group control-title">
-            <label for="input-title">Challenge title</label>
-            <input id="input-title" name="title" type="text" maxlength="120" required autocomplete="off" />
-          </div>
-
-          <div class="control-group control-lang">
-            <label for="select-language">Runtime</label>
-            <select id="select-language" name="language">
-              <option value="python">Python 3.12 (unittest)</option>
-              <option value="javascript">Node 24 (node:test)</option>
-            </select>
-          </div>
-
-          <div class="control-group control-forks">
-            <div class="slider-label-row">
-              <label for="input-fork-count">Parallel forks</label>
-              <output id="fork-count-output" for="input-fork-count" class="tabular-nums">5 VMs</output>
+          <form id="race-form" class="race-controls" novalidate>
+            <div class="control-group control-title">
+              <label class="b3-label" for="input-title">Challenge title</label>
+              <input id="input-title" name="title" type="text" class="b3-sunken control-input" maxlength="120" required autocomplete="off" />
             </div>
-            <input id="input-fork-count" name="fork_count" type="range" min="2" max="5" step="1" value="5" />
-          </div>
 
-          <div class="control-group control-launch">
-            <button type="submit" id="btn-launch" class="btn btn-primary">
-              <span class="btn-label" id="btn-launch-label">Launch 5x Fork Race</span>
-              <kbd class="kbd-hint" aria-hidden="true">&#8984;&#9166;</kbd>
-            </button>
-          </div>
-        </form>
-
-        <div id="form-error" class="inline-alert" role="alert" hidden></div>
-
-        <div id="editor-grid" class="editor-grid">
-          <div class="editor-pane">
-            <div class="editor-header">
-              <span class="mono-filename" id="source-filename-label">solution.py</span>
-              <span class="mono-subtle tabular-nums" id="source-lines-label">0 lines</span>
+            <div class="control-group control-lang">
+              <label class="b3-label" for="select-language">Runtime</label>
+              <select id="select-language" name="language" class="b3-sunken control-input">
+                <option value="python">Python 3.12 (unittest)</option>
+                <option value="javascript">Node 24 (node:test)</option>
+              </select>
             </div>
-            <textarea
-              id="input-source"
-              name="source_code"
-              class="code-editor"
-              spellcheck="false"
-              autocapitalize="off"
-              autocomplete="off"
-              aria-label="Buggy source code"
-              rows="14"
-            ></textarea>
-          </div>
 
-          <div class="editor-pane">
-            <div class="editor-header">
-              <span class="mono-filename" id="test-filename-label">test_solution.py</span>
-              <span class="mono-subtle tabular-nums" id="test-lines-label">0 lines</span>
+            <div class="control-group control-forks">
+              <span class="b3-label" id="fork-seg-label">Parallel forks</span>
+              <input id="input-fork-count" name="fork_count" type="hidden" value="5" />
+              <div id="fork-count-seg" class="b3-seg fork-seg" role="group" aria-labelledby="fork-seg-label">
+                <button type="button" data-fork-count="2" aria-pressed="false">2 VMs</button>
+                <button type="button" data-fork-count="3" aria-pressed="false">3 VMs</button>
+                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5 VMs</button>
+              </div>
             </div>
-            <textarea
-              id="input-test"
-              name="test_code"
-              class="code-editor"
-              spellcheck="false"
-              autocapitalize="off"
-              autocomplete="off"
-              aria-label="Unit test suite"
-              rows="14"
-            ></textarea>
+
+            <div class="control-group control-launch">
+              <button type="submit" id="btn-launch" class="b3-btn b3-btn-brand">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 3.5 12.5 8 5 12.5V3.5Z" fill="currentColor" />
+                </svg>
+                <span class="btn-label" id="btn-launch-label">Launch 5× fork race</span>
+                <kbd class="kbd-hint" aria-hidden="true">&#8984;&#9166;</kbd>
+              </button>
+            </div>
+          </form>
+
+          <div id="form-error" class="inline-alert" role="alert" hidden></div>
+
+          <div id="editor-grid" class="editor-grid">
+            <div class="editor-pane b3-sunken">
+              <div class="editor-header">
+                <span class="mono-filename" id="source-filename-label">solution.py</span>
+                <span class="mono-subtle tabular-nums" id="source-lines-label">0 lines</span>
+              </div>
+              <textarea
+                id="input-source"
+                name="source_code"
+                class="code-editor"
+                spellcheck="false"
+                autocapitalize="off"
+                autocomplete="off"
+                aria-label="Buggy source code"
+                rows="12"
+              ></textarea>
+            </div>
+
+            <div class="editor-pane b3-sunken">
+              <div class="editor-header">
+                <span class="mono-filename" id="test-filename-label">test_solution.py</span>
+                <span class="mono-subtle tabular-nums" id="test-lines-label">0 lines</span>
+              </div>
+              <textarea
+                id="input-test"
+                name="test_code"
+                class="code-editor"
+                spellcheck="false"
+                autocapitalize="off"
+                autocomplete="off"
+                aria-label="Unit test suite"
+                rows="12"
+              ></textarea>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- Live 5-Lane Racing Pit Wall -->
-      <section id="pit-wall" class="panel pit-panel" aria-labelledby="pit-heading">
-        <div class="panel-header">
-          <div class="panel-title-group">
-            <span class="eyebrow">SPECULATIVE EXECUTION GRID</span>
-            <h2 id="pit-heading">5-Lane Racing Pit Wall</h2>
+      <!-- Live 5-Lane Racing Pit Wall (OvCard + OvPanelHead) -->
+      <section id="pit-wall" class="b3-card pit-panel" data-kind="box" aria-labelledby="pit-heading">
+        <div class="b3-panel-head">
+          <div class="panel-head-title">
+            <h2 id="pit-heading" class="b3-heading">5-lane racing pit wall</h2>
+            <span id="pit-race-title" class="panel-head-sub"></span>
           </div>
           <div class="pit-toolbar">
-            <span id="race-status-banner" class="status-pill status-neutral">
-              <span class="status-dot" aria-hidden="true"></span>
+            <span id="race-status-banner" class="b3-pill" data-tone="quiet">
               <span id="race-status-text">Ready to launch</span>
             </span>
-            <button type="button" id="btn-export-md" class="btn btn-ghost btn-compact" disabled>Export MD</button>
-            <button type="button" id="btn-export-json" class="btn btn-ghost btn-compact" disabled>Export JSON</button>
+            <button type="button" id="btn-export-md" class="b3-btn b3-btn-raised" data-size="sm" disabled>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2.5v7.25M5.25 7.25 8 10l2.75-2.75M3 12.5h10" />
+              </svg>
+              <span>Export .md</span>
+            </button>
+            <button type="button" id="btn-export-json" class="b3-btn b3-btn-raised" data-size="sm" disabled>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5.5 3.5c-1 0-1.5.5-1.5 1.5v1.5c0 .75-.5 1.5-1.25 1.5.75 0 1.25.75 1.25 1.5V11c0 1 .5 1.5 1.5 1.5M10.5 3.5c1 0 1.5.5 1.5 1.5v1.5c0 .75.5 1.5 1.25 1.5-.75 0-1.25.75-1.25 1.5V11c0 1-.5 1.5-1.5 1.5" />
+              </svg>
+              <span>JSON</span>
+            </button>
           </div>
         </div>
 
-        <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
-
-        <div id="lane-grid" class="lane-grid" style="--lanes: 5" aria-live="polite"></div>
+        <div class="b3-card-body pit-body">
+          <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
+          <div id="lane-grid" class="lane-grid" style="--lanes: 5" aria-live="polite"></div>
+        </div>
       </section>
 
       <!-- Winning Patch & Diff Comparison Workbench -->
-      <section id="diff-section" class="panel diff-panel" aria-labelledby="diff-heading" hidden>
-        <div class="panel-header">
-          <div class="panel-title-group">
-            <span class="eyebrow">PATCH INSPECTOR</span>
-            <h2 id="diff-heading">Winning Diff &amp; Strategy Comparison</h2>
+      <section id="diff-section" class="b3-card diff-panel" data-kind="box" aria-labelledby="diff-heading" hidden>
+        <div class="b3-panel-head">
+          <div class="panel-head-title">
+            <h2 id="diff-heading" class="b3-heading">Winning diff &amp; strategy comparison</h2>
           </div>
           <div class="diff-controls">
-            <div class="segmented" role="group" aria-label="Diff view mode">
-              <button type="button" class="seg-btn is-active" data-diff-mode="split">Side-by-side</button>
-              <button type="button" class="seg-btn" data-diff-mode="unified">Unified</button>
+            <div class="b3-seg" role="group" aria-label="Diff view mode">
+              <button type="button" class="active" data-diff-mode="split" aria-pressed="true">Side-by-side</button>
+              <button type="button" data-diff-mode="unified" aria-pressed="false">Unified</button>
             </div>
-            <button type="button" id="btn-copy-patch" class="btn btn-secondary btn-compact">Copy patched code</button>
-            <button type="button" id="btn-open-diff-modal" class="btn btn-ghost btn-compact">Expand</button>
+            <button type="button" id="btn-copy-patch" class="b3-btn b3-btn-raised" data-size="sm">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" />
+                <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+              </svg>
+              <span>Copy patch</span>
+            </button>
+            <button type="button" id="btn-open-diff-modal" class="b3-btn b3-btn-raised" data-size="sm">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" />
+              </svg>
+              <span>Expand</span>
+            </button>
           </div>
         </div>
 
-        <div id="diff-lane-tabs" class="diff-lane-tabs" role="tablist" aria-label="Select lane patch"></div>
-        <div id="diff-meta-strip" class="diff-meta-strip tabular-nums"></div>
-        <div id="diff-viewport" class="diff-viewport"></div>
+        <div class="b3-card-body diff-body">
+          <div id="diff-lane-tabs" class="diff-lane-tabs" role="tablist" aria-label="Select lane patch"></div>
+          <div id="diff-meta-strip" class="diff-meta-strip tabular-nums"></div>
+          <div id="diff-viewport" class="diff-viewport"></div>
+        </div>
       </section>
 
       <!-- Strategy Leaderboard & Historical Race Log -->
       <section id="history-section" class="history-layout" aria-labelledby="history-heading">
-        <div class="panel leaderboard-panel">
-          <div class="panel-header">
-            <div class="panel-title-group">
-              <span class="eyebrow">STRATEGY WIN RATE</span>
-              <h2 id="leaderboard-heading">Strategy Leaderboard</h2>
-            </div>
+        <div class="b3-card leaderboard-panel" data-kind="box">
+          <div class="b3-panel-head">
+            <h2 id="leaderboard-heading" class="b3-heading">Strategy leaderboard</h2>
           </div>
-          <div id="stats-strip" class="stats-strip tabular-nums"></div>
-          <div id="strategy-chart" class="strategy-chart" aria-label="Strategy win rate chart"></div>
+          <div class="b3-card-body leaderboard-body">
+            <div id="stats-strip" class="stats-strip tabular-nums"></div>
+            <div id="strategy-chart" class="strategy-chart" aria-label="Strategy win rate chart"></div>
+          </div>
         </div>
 
-        <div class="panel races-panel">
-          <div class="panel-header">
-            <div class="panel-title-group">
-              <span class="eyebrow">SQLITE PERSISTED LOG</span>
-              <h2 id="history-heading">Recent Fork Races</h2>
-            </div>
-            <button type="button" id="btn-refresh-history" class="btn btn-ghost btn-compact">Refresh</button>
+        <div class="b3-card races-panel" data-kind="box">
+          <div class="b3-panel-head">
+            <h2 id="history-heading" class="b3-heading">Recent fork races</h2>
+            <button type="button" id="btn-refresh-history" class="b3-btn b3-btn-raised" data-size="sm">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13 8a5 5 0 1 1-1.35-3.43M13 3v2.75h-2.75" />
+              </svg>
+              <span>Refresh</span>
+            </button>
           </div>
 
-          <div tabindex="0" role="region" aria-labelledby="history-table-caption" class="table-wrapper">
-            <table class="races-table">
-              <caption id="history-table-caption" class="sr-only">Historical Fork Arena races persisted in SQLite</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Challenge</th>
-                  <th scope="col">Lang</th>
-                  <th scope="col">Boot</th>
-                  <th scope="col">Fork</th>
-                  <th scope="col">Winner</th>
-                  <th scope="col">Passed</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="races-tbody">
-                <tr>
-                  <td colspan="7" class="empty-cell">No races recorded yet. Launch a 5x fork race above.</td>
-                </tr>
-              </tbody>
-            </table>
+          <div class="b3-card-body races-body">
+            <div tabindex="0" role="region" aria-labelledby="history-table-caption" class="table-wrapper">
+              <table class="b3-table races-table">
+                <caption id="history-table-caption" class="sr-only">Historical Fork Arena races</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Challenge</th>
+                    <th scope="col">Runtime</th>
+                    <th scope="col">Boot</th>
+                    <th scope="col">Fork</th>
+                    <th scope="col">Winner</th>
+                    <th scope="col">Passed</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="races-tbody">
+                  <tr>
+                    <td colspan="7" class="empty-cell">No races recorded yet. Launch a 5× fork race above.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -303,20 +364,20 @@
       <div class="dialog-shell">
         <div class="dialog-header">
           <div>
-            <span class="eyebrow" id="diff-dialog-eyebrow">LANE PATCH</span>
-            <h1 id="diff-dialog-title">Patch Diff</h1>
+            <div class="b3-label" id="diff-dialog-eyebrow">Lane patch</div>
+            <h1 id="diff-dialog-title">Patch diff</h1>
           </div>
           <form method="dialog">
-            <button type="submit" value="close" class="btn btn-ghost btn-compact" autofocus>Close</button>
+            <button type="submit" value="close" class="b3-btn b3-btn-raised" data-size="sm" autofocus>Close</button>
           </form>
         </div>
         <div class="dialog-toolbar">
-          <div class="segmented" role="group" aria-label="Modal diff view mode">
-            <button type="button" class="seg-btn is-active" data-modal-diff-mode="split">Side-by-side</button>
-            <button type="button" class="seg-btn" data-modal-diff-mode="unified">Unified</button>
-            <button type="button" class="seg-btn" data-modal-diff-mode="source">Full source</button>
+          <div class="b3-seg" role="group" aria-label="Modal diff view mode">
+            <button type="button" class="active" data-modal-diff-mode="split" aria-pressed="true">Side-by-side</button>
+            <button type="button" data-modal-diff-mode="unified" aria-pressed="false">Unified</button>
+            <button type="button" data-modal-diff-mode="source" aria-pressed="false">Full source</button>
           </div>
-          <button type="button" id="btn-modal-copy" class="btn btn-secondary btn-compact">Copy patched code</button>
+          <button type="button" id="btn-modal-copy" class="b3-btn b3-btn-raised" data-size="sm">Copy patched code</button>
         </div>
         <div id="diff-dialog-body" class="dialog-body"></div>
       </div>
@@ -327,11 +388,11 @@
       <div class="dialog-shell">
         <div class="dialog-header">
           <div>
-            <span class="eyebrow">FIRECRACKER MICROVM TELEMETRY</span>
-            <h1 id="timing-dialog-title">Fork Server-Timing Breakdown</h1>
+            <div class="b3-label">Firecracker microVM telemetry</div>
+            <h1 id="timing-dialog-title">Fork Server-Timing breakdown</h1>
           </div>
           <form method="dialog">
-            <button type="submit" value="close" class="btn btn-ghost btn-compact" autofocus>Close</button>
+            <button type="submit" value="close" class="b3-btn b3-btn-raised" data-size="sm" autofocus>Close</button>
           </form>
         </div>
         <div id="timing-dialog-body" class="dialog-body"></div>

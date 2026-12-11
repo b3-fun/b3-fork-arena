@@ -15,13 +15,15 @@ import type { CreateRaceInput, RaceEvent, SupportedLanguage } from "./types.ts";
 const PUBLIC_DIR = fileURLToPath(new URL("../public", import.meta.url));
 const APP_VERSION = "1.0.0";
 
-const STATIC_FILES: Record<string, { file: string; contentType: string }> = {
+const STATIC_FILES: Record<string, { file: string; contentType: string; binary?: boolean }> = {
   "/": { file: "index.html", contentType: "text/html; charset=utf-8" },
   "/index.html": { file: "index.html", contentType: "text/html; charset=utf-8" },
   "/b3iq-ui.css": { file: "b3iq-ui.css", contentType: "text/css; charset=utf-8" },
   "/styles.css": { file: "styles.css", contentType: "text/css; charset=utf-8" },
   "/app.js": { file: "app.js", contentType: "text/javascript; charset=utf-8" },
   "/favicon.svg": { file: "favicon.svg", contentType: "image/svg+xml" },
+  "/manrope.woff2": { file: "manrope.woff2", contentType: "font/woff2", binary: true },
+  "/geist-mono.woff2": { file: "geist-mono.woff2", contentType: "font/woff2", binary: true },
 };
 
 export interface AppDependencies {
@@ -340,8 +342,12 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
       if (!fs.existsSync(fullPath)) {
         return c.text("Not Found", 404);
       }
-      const content = fs.readFileSync(fullPath, "utf8");
       c.header("Content-Type", meta.contentType);
+      if (meta.binary) {
+        const buf = fs.readFileSync(fullPath);
+        return c.body(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), 200);
+      }
+      const content = fs.readFileSync(fullPath, "utf8");
       return c.body(content, 200);
     });
   }

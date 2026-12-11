@@ -1,3 +1,23 @@
+const ICON_CHECK_12 =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m5.5 8.2 1.7 1.7 3.3-3.5"/></svg>';
+
+const ICON_ALERT_12 =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25 14 13H2L8 2.25Z"/><path d="M8 6.25v3M8 11.25h.01"/></svg>';
+
+const ICON_DIFF_12 =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 4.5 2.5 8l3 3.5M10.5 4.5 13.5 8l-3 3.5"/></svg>';
+
+const ICON_COPY_12 =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
+
+const PRESET_SHORT_LABELS = {
+  "token-bucket-race": "Token Bucket Race",
+  "cron-next-tick": "Cron Next-Tick",
+  "weighted-job-dp": "Weighted Job DP",
+  "mini-sql-3vl": "Mini SQL Engine",
+  "dag-async-scheduler": "Async DAG Scheduler",
+};
+
 const state = {
   presets: [],
   strategies: [],
@@ -8,6 +28,7 @@ const state = {
   modalDiffMode: "split",
   modalLaneId: null,
   eventSource: null,
+  pollTimer: null,
   activeVms: 0,
   forkClientStartMs: null,
   timerRaf: null,
@@ -16,6 +37,7 @@ const state = {
 
 const els = {
   runtimePill: document.getElementById("runtime-pill"),
+  runtimeDot: document.getElementById("runtime-dot"),
   runtimeLabel: document.getElementById("runtime-label"),
   historyCountBadge: document.getElementById("history-count-badge"),
   btnThemeToggle: document.getElementById("btn-theme-toggle"),
@@ -42,12 +64,13 @@ const els = {
   inputTitle: document.getElementById("input-title"),
   selectLanguage: document.getElementById("select-language"),
   inputForkCount: document.getElementById("input-fork-count"),
-  forkCountOutput: document.getElementById("fork-count-output"),
+  forkCountSeg: document.getElementById("fork-count-seg"),
   btnLaunch: document.getElementById("btn-launch"),
   btnLaunchLabel: document.getElementById("btn-launch-label"),
   formError: document.getElementById("form-error"),
   editorGrid: document.getElementById("editor-grid"),
   btnToggleEditors: document.getElementById("btn-toggle-editors"),
+  btnToggleEditorsLabel: document.getElementById("btn-toggle-editors-label"),
   btnResetPreset: document.getElementById("btn-reset-preset"),
   sourceFilenameLabel: document.getElementById("source-filename-label"),
   testFilenameLabel: document.getElementById("test-filename-label"),
@@ -57,6 +80,7 @@ const els = {
   inputTest: document.getElementById("input-test"),
 
   pitHeading: document.getElementById("pit-heading"),
+  pitRaceTitle: document.getElementById("pit-race-title"),
   raceStatusBanner: document.getElementById("race-status-banner"),
   raceStatusText: document.getElementById("race-status-text"),
   raceErrorBanner: document.getElementById("race-error-banner"),
@@ -87,7 +111,7 @@ const els = {
   toast: document.getElementById("toast"),
 };
 
-// ---------------- Theme Toggle (B3IQ Light Zinc default + Dark Zinc toggle) ----------------
+// ---------------- Theme Toggle ----------------
 function getStoredScheme() {
   try {
     const v = localStorage.getItem("color-scheme");
@@ -162,13 +186,14 @@ function formatMs(ms) {
   if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "--";
   const num = Number(ms);
   if (num < 100) return `${num.toFixed(1)} ms`;
-  if (num < 10_000) return `${Math.round(num)} ms`;
-  return `${(num / 1000).toFixed(2)} s`;
+  if (num < 1000) return `${Math.round(num)} ms`;
+  if (num < 10_000) return `${(num / 1000).toFixed(2)}s`;
+  return `${(num / 1000).toFixed(1)}s`;
 }
 
 function formatShortSandbox(id) {
-  if (!id) return "pending";
-  return id.length > 18 ? `${id.slice(0, 12)}...${id.slice(-4)}` : id;
+  if (!id) return "Pending";
+  return id.length > 18 ? `${id.slice(0, 10)}…${id.slice(-4)}` : id;
 }
 
 let toastTimer = null;
@@ -211,19 +236,22 @@ async function fetchHealth() {
     state.activeVms = Number(data.active_vms ?? 0);
 
     if (data.demo_mode) {
-      els.runtimePill.className = "status-pill status-warn";
-      els.runtimeLabel.textContent = `DEMO MODE · ${data.model}`;
+      els.runtimePill.dataset.tone = "warning";
+      els.runtimeDot.className = "b3-live-dot is-warn";
+      els.runtimeLabel.textContent = "Demo mode";
     } else if (data.ok) {
-      const host = String(data.api_url || "").replace(/^https?:\/\//, "");
-      els.runtimePill.className = "status-pill status-pass";
-      els.runtimeLabel.textContent = `B3IQ ${host} · ${data.model}`;
+      els.runtimePill.dataset.tone = "quiet";
+      els.runtimeDot.className = "b3-live-dot";
+      els.runtimeLabel.textContent = "Sandbox ready";
     } else {
-      els.runtimePill.className = "status-pill status-fail";
-      els.runtimeLabel.textContent = "Database unavailable";
+      els.runtimePill.dataset.tone = "error";
+      els.runtimeDot.className = "b3-live-dot is-error";
+      els.runtimeLabel.textContent = "Runtime degraded";
     }
   } catch {
-    els.runtimePill.className = "status-pill status-fail";
-    els.runtimeLabel.textContent = "Server unreachable";
+    els.runtimePill.dataset.tone = "error";
+    els.runtimeDot.className = "b3-live-dot is-error";
+    els.runtimeLabel.textContent = "Disconnected";
   }
 }
 
@@ -254,20 +282,22 @@ async function loadInitialData() {
 // ---------------- Presets & Editor Deck ----------------
 function renderPresetBar() {
   els.presetBar.innerHTML = state.presets
-    .map(
-      (p) => `
+    .map((p) => {
+      const chipLabel = PRESET_SHORT_LABELS[p.id] || p.title;
+      return `
       <button
         type="button"
         role="tab"
         class="preset-pill"
         data-preset-id="${escapeHtml(p.id)}"
+        title="${escapeHtml(p.title)}"
         aria-selected="${p.id === state.activePresetId ? "true" : "false"}"
       >
-        <span>${escapeHtml(p.title)}</span>
+        <span>${escapeHtml(chipLabel)}</span>
         <span class="lang-chip">${p.language === "python" ? "PY" : "JS"}</span>
       </button>
-    `,
-    )
+    `;
+    })
     .join("");
 }
 
@@ -298,17 +328,24 @@ function updateEditorMeta() {
   els.testLinesLabel.textContent = `${testLines} lines`;
 }
 
-function updateForkSliderUI() {
-  const count = Number(els.inputForkCount.value);
-  els.forkCountOutput.textContent = `${count} VMs`;
-  els.btnLaunchLabel.textContent = `Launch ${count}x Fork Race`;
-  els.kpiForkHeading.textContent = `${count}x FIRECRACKER FORK`;
-  els.pitHeading.textContent = `${count}-Lane Racing Pit Wall`;
-  if (!CSS.supports("accent-color", "auto")) {
-    const pct = ((count - 2) / 3) * 100;
-    els.inputForkCount.style.setProperty("--progress", `${pct}%`);
+function setForkCount(count) {
+  const normalized = [2, 3, 5].includes(Number(count)) ? Number(count) : 5;
+  els.inputForkCount.value = String(normalized);
+  for (const btn of els.forkCountSeg.querySelectorAll("button[data-fork-count]")) {
+    const active = Number(btn.dataset.forkCount) === normalized;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
   }
+  updateForkCountUI();
+}
+
+function updateForkCountUI() {
+  const count = Number(els.inputForkCount.value) || 5;
+  els.btnLaunchLabel.textContent = `Launch ${count}× fork race`;
   if (!state.currentRace) {
+    els.kpiForkHeading.textContent = `${count}× Firecracker fork`;
+    els.pitHeading.textContent = `${count}-lane racing pit wall`;
+    els.pitRaceTitle.textContent = "";
     renderIdleLanes();
   }
 }
@@ -326,7 +363,7 @@ function hideFormError() {
 function setEditorsCollapsed(collapsed) {
   els.editorGrid.hidden = collapsed;
   els.btnToggleEditors.setAttribute("aria-expanded", collapsed ? "false" : "true");
-  els.btnToggleEditors.textContent = collapsed ? "Show editors" : "Collapse editors";
+  els.btnToggleEditorsLabel.textContent = collapsed ? "Show editors" : "Hide editors";
 }
 
 // ---------------- Pit Wall Rendering ----------------
@@ -338,16 +375,15 @@ function renderIdleLanes() {
     .map(
       (s, i) => `
       <article class="lane-col">
-        <div class="lane-rail"><div class="lane-rail-fill"></div></div>
         <div class="lane-head">
           <div class="lane-head-top">
-            <span class="lane-num">LANE 0${i + 1} · T=${s.temperature}</span>
-            <span class="status-pill status-neutral"><span class="status-dot"></span>STANDBY</span>
+            <span class="lane-num tabular-nums">Lane 0${i + 1} · T=${s.temperature}</span>
+            <span class="b3-pill" data-tone="quiet">Standby</span>
           </div>
-          <div class="lane-title">${escapeHtml(s.label)}</div>
+          <div class="lane-title" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</div>
           <div class="lane-sbx">
-            <span class="lane-sbx-id">awaiting fork</span>
-            <span>attempt 0/2</span>
+            <span class="lane-sbx-id">Awaiting fork</span>
+            <span class="tabular-nums">Attempt 0/2</span>
           </div>
         </div>
         <div class="lane-metrics tabular-nums">
@@ -357,9 +393,9 @@ function renderIdleLanes() {
         </div>
         <div class="lane-terminal"><span class="term-line term-system">${escapeHtml(s.summary)}</span></div>
         <div class="lane-footer">
-          <span class="mono-subtle">ready</span>
+          <span class="mono-subtle">Ready</span>
           <div class="lane-actions">
-            <button type="button" class="btn btn-ghost btn-xs" disabled>Diff</button>
+            <button type="button" class="b3-btn b3-btn-raised" data-size="xs" disabled>${ICON_DIFF_12}<span>Diff</span></button>
           </div>
         </div>
       </article>
@@ -368,68 +404,166 @@ function renderIdleLanes() {
     .join("");
 }
 
-function statusPillMeta(lane) {
-  switch (lane.status) {
-    case "queued":
-      return { cls: "status-neutral", label: "QUEUED" };
-    case "forked":
-      return { cls: "status-run", label: "FORKED" };
-    case "thinking":
-      return { cls: "status-run", label: "THINKING" };
-    case "retrying":
-      return { cls: "status-warn", label: `RETRY ${lane.attempt}/${lane.max_attempts}` };
-    case "testing":
-      return { cls: "status-run", label: "TESTING" };
-    case "passed":
-      return { cls: "status-pass", label: lane.is_winner ? "P1 PASSED" : "PASSED" };
-    case "failed":
-      return { cls: "status-fail", label: "FAILED" };
-    default:
-      return { cls: "status-neutral", label: String(lane.status).toUpperCase() };
+function renderLanePill(lane) {
+  if (lane.status === "passed") {
+    if (lane.is_winner) {
+      return `<span class="b3-pill" data-tone="brand">${ICON_CHECK_12}<span>P1 · ${escapeHtml(formatMs(lane.total_ms))}</span></span>`;
+    }
+    return `<span class="b3-pill" data-tone="success">${ICON_CHECK_12}<span>Passed</span></span>`;
   }
+  if (lane.status === "failed") {
+    return `<span class="b3-pill" data-tone="error">${ICON_ALERT_12}<span>Failed</span></span>`;
+  }
+  if (lane.status === "retrying") {
+    return `<span class="b3-pill" data-tone="warning"><span class="b3-live-dot is-warn" aria-hidden="true"></span><span>Retry ${lane.attempt}/${lane.max_attempts}</span></span>`;
+  }
+  if (lane.status === "forked" || lane.status === "thinking" || lane.status === "testing") {
+    const label = lane.status === "forked" ? "Forked" : lane.status === "thinking" ? "Thinking" : "Testing";
+    return `<span class="b3-pill" data-tone="brand"><span class="b3-live-dot is-brand" aria-hidden="true"></span><span>${label}</span></span>`;
+  }
+  return `<span class="b3-pill" data-tone="quiet">Queued</span>`;
+}
+
+function buildCompactTerminalHtml(lane) {
+  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
+  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
+
+  // Coalesce consecutive chunks from the same stream so streamed stdout/stderr (e.g. unittest -v)
+  // reassembles cleanly into complete lines like `test_concurrent_burst ... ok`.
+  const rawEntries = Array.isArray(lane.logs) ? lane.logs : [];
+  const mergedBlocks = [];
+  for (const entry of rawEntries) {
+    const stream = String(entry.stream || "system");
+    const text = String(entry.text ?? "").replaceAll("\r\n", "\n");
+    const prev = mergedBlocks[mergedBlocks.length - 1];
+    if (prev && prev.stream === stream && (stream === "stdout" || stream === "stderr")) {
+      prev.text += text;
+    } else {
+      mergedBlocks.push({ stream, text });
+    }
+  }
+
+  // On a completed passing lane with multiple attempts, prefer the final passing test run's output.
+  let activeBlocks = mergedBlocks;
+  if (isPass && mergedBlocks.length > 0) {
+    let lastAttemptStart = -1;
+    for (let i = mergedBlocks.length - 1; i >= 0; i -= 1) {
+      if (mergedBlocks[i].stream === "system" && /^Model responded in|^Attempt \d+/i.test(mergedBlocks[i].text.trim())) {
+        lastAttemptStart = i;
+        if (/^Model responded in/i.test(mergedBlocks[i].text.trim())) break;
+      }
+    }
+    if (lastAttemptStart >= 0) {
+      const slice = mergedBlocks.slice(lastAttemptStart).filter((b) => b.stream !== "system");
+      if (slice.length > 0) activeBlocks = slice;
+    }
+  }
+
+  const cleanLines = [];
+  for (const block of activeBlocks) {
+    const split = block.text.split("\n");
+    for (const rawLine of split) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^[-=]{10,}$/.test(trimmed)) continue;
+      // Compact verbose Python unittest class paths so test names fit cleanly without horizontal overflow
+      const compact = rawLine
+        .trimEnd()
+        .replace(/\s+\([A-Za-z0-9_.]+\)\s+\.\.\.\s*/, " · ");
+      cleanLines.push({ stream: block.stream, text: compact });
+    }
+  }
+
+  if (cleanLines.length === 0) {
+    return `<span class="term-line term-system">Waiting for microVM fork…</span>`;
+  }
+
+  // Keep the most relevant lines (last 8 lines for crisp vertical density)
+  const displayLines = cleanLines.slice(-8);
+  const logMarkup = displayLines
+    .map(({ stream, text }) => {
+      const trimmed = text.trim();
+      let extra = "";
+      if (
+        isPass &&
+        (/^OK\b/.test(trimmed) ||
+          /^Ran \d+ tests?/.test(trimmed) ||
+          /(\.\.\.|·)\s*ok$/i.test(trimmed) ||
+          /^✔|^# pass/i.test(trimmed))
+      ) {
+        extra = " is-ok-line";
+      } else if (
+        isFail &&
+        (stream === "stderr" || /^(FAIL|ERROR|AssertionError|Traceback)/i.test(trimmed))
+      ) {
+        extra = " is-error-line";
+      }
+      return `<span class="term-line term-${escapeHtml(stream)}${extra}">${escapeHtml(text)}</span>`;
+    })
+    .join("\n");
+
+  // If output is brief on a finished lane and a diff exists, append a concise 2-3 line patch preview
+  let patchSnippet = "";
+  if (displayLines.length <= 5 && lane.diff_text) {
+    const added = String(lane.diff_text)
+      .split("\n")
+      .filter((l) => l.startsWith("+") && !l.startsWith("+++") && l.slice(1).trim().length > 0)
+      .slice(0, 2);
+    if (added.length > 0) {
+      patchSnippet =
+        `<span class="term-divider"></span>` +
+        `<span class="term-patch-label">Patch (+${lane.diff_additions} / -${lane.diff_deletions})</span>` +
+        added
+          .map((line) => `<span class="term-line term-patch-add">${escapeHtml(line.slice(0, 48))}</span>`)
+          .join("\n");
+    }
+  }
+
+  return `${logMarkup}${patchSnippet}`;
 }
 
 function renderRace(race) {
   state.currentRace = race;
   els.laneGrid.style.setProperty("--lanes", String(race.fork_count));
-  els.pitHeading.textContent = `${race.fork_count}-Lane Racing Pit Wall · ${race.title}`;
+  els.pitHeading.textContent = `${race.fork_count}-lane racing pit wall`;
+  els.pitRaceTitle.textContent = race.title || "";
 
-  // Top KPI updates
+  // Top unified telemetry strip
   els.kpiBootMs.innerHTML =
     race.boot_ms !== null
       ? `${Math.round(race.boot_ms)}<span class="kpi-unit">ms</span>`
       : `--<span class="kpi-unit">ms</span>`;
-  els.kpiBaseId.textContent = race.base_sandbox_id ? formatShortSandbox(race.base_sandbox_id) : "booting...";
+  els.kpiBaseId.textContent = race.base_sandbox_id ? formatShortSandbox(race.base_sandbox_id) : "Booting…";
   els.kpiSeedSub.textContent =
     race.seed_ms !== null
-      ? `Seeded source + tests in ${formatMs(race.seed_ms)} · egress deny`
-      : "1 base VM · egress deny · 0 secrets";
+      ? `Seeded in ${formatMs(race.seed_ms)} · egress deny`
+      : "1 base VM · egress deny";
 
-  els.kpiForkHeading.textContent = `${race.fork_count}x FIRECRACKER FORK`;
+  els.kpiForkHeading.textContent = `${race.fork_count}× Firecracker fork`;
   els.kpiForkMs.innerHTML =
     race.fork_ms !== null
       ? `${race.fork_ms < 100 ? race.fork_ms.toFixed(1) : Math.round(race.fork_ms)}<span class="kpi-unit">ms</span>`
       : `--<span class="kpi-unit">ms</span>`;
 
   if (race.fork_mode === "parallel_create") {
-    els.kpiForkMode.textContent = "PARALLEL FALLBACK";
-    els.kpiForkMode.className = "mode-tag mode-tag-warn";
-    els.kpiForkSub.textContent = race.fork_fallback_reason || "Node fell back to parallel sandbox create";
+    els.kpiForkMode.textContent = "Parallel fallback";
+    els.kpiForkMode.dataset.tone = "warning";
+    els.kpiForkSub.textContent = "Parallel sandbox create";
   } else if (race.fork_mode === "demo") {
-    els.kpiForkMode.textContent = "DEMO COW FORK";
-    els.kpiForkMode.className = "mode-tag";
-    els.kpiForkSub.textContent = "Simulated COW fork (DEMO_MODE=1)";
+    els.kpiForkMode.textContent = "Demo fork";
+    els.kpiForkMode.dataset.tone = "quiet";
+    els.kpiForkSub.textContent = "Simulated COW fork";
   } else {
-    els.kpiForkMode.textContent = "COW FORK";
-    els.kpiForkMode.className = "mode-tag";
+    els.kpiForkMode.textContent = "COW fork";
+    els.kpiForkMode.dataset.tone = "brand";
     const coldSpeedup =
       race.boot_ms && race.fork_ms && race.fork_ms > 0 && race.boot_ms >= 200
         ? (race.boot_ms * race.fork_count) / race.fork_ms
         : null;
     els.kpiForkSub.textContent =
       coldSpeedup && coldSpeedup >= 1.5
-        ? `${coldSpeedup.toFixed(1)}x faster than ${race.fork_count} cold boots`
-        : "Copy-on-write memory + disk clone · 0s install";
+        ? `${coldSpeedup.toFixed(1)}× faster than cold boots`
+        : "Copy-on-write clone";
   }
 
   els.btnTimingDrawer.hidden = !(Array.isArray(race.fork_timing) && race.fork_timing.length > 0);
@@ -438,46 +572,47 @@ function renderRace(race) {
   els.kpiActiveVms.textContent = String(isRunning ? state.activeVms : 0);
   if (isRunning) {
     els.kpiVmBadge.textContent = `${race.sandboxes_total || state.activeVms} live`;
-    els.kpiCleanupSub.textContent = "Isolated microVMs running · zero egress";
+    els.kpiCleanupSub.textContent = "Isolated microVMs · zero egress";
   } else if (race.sandboxes_total > 0) {
     els.kpiVmBadge.textContent = `${race.sandboxes_cleaned}/${race.sandboxes_total} torn down`;
-    els.kpiCleanupSub.textContent = `Cleaned in ${formatMs(race.cleanup_ms)} · 0 orphan VMs`;
+    els.kpiCleanupSub.textContent = `Cleaned in ${formatMs(race.cleanup_ms)} · 0 orphans`;
   } else {
-    els.kpiVmBadge.textContent = "idle";
-    els.kpiCleanupSub.textContent = "Guaranteed automatic teardown";
+    els.kpiVmBadge.textContent = "Idle";
+    els.kpiCleanupSub.textContent = "Automatic teardown";
   }
 
   if (race.winner_strategy) {
     els.kpiWinnerName.textContent = race.winner_strategy;
     const winLane = race.lanes.find((l) => l.id === race.winner_lane_id);
-    els.kpiWinAttempt.textContent = winLane ? `attempt ${winLane.attempt}/${winLane.max_attempts}` : "P1";
+    els.kpiWinAttempt.textContent = winLane ? `Attempt ${winLane.attempt}/${winLane.max_attempts}` : "P1";
     els.kpiWinnerSub.textContent = `Solved in ${formatMs(race.winner_total_ms)} · tests ${formatMs(race.winner_exec_ms)}`;
   } else if (isRunning) {
-    els.kpiWinnerName.textContent = "Racing...";
-    els.kpiWinAttempt.textContent = "live";
-    els.kpiWinnerSub.textContent = "First lane with exit code 0 takes P1";
+    els.kpiWinnerName.textContent = "Racing…";
+    els.kpiWinAttempt.textContent = "Live";
+    els.kpiWinnerSub.textContent = "First lane with exit 0 wins";
   } else {
-    els.kpiWinnerName.textContent = "No Passing Patch";
+    els.kpiWinnerName.textContent = "No passing patch";
     els.kpiWinAttempt.textContent = "0 passed";
-    els.kpiWinnerSub.textContent = "Inspect lane logs below to see failure traces";
+    els.kpiWinnerSub.textContent = "Inspect lane logs below";
   }
 
-  // Status banner
+  // Pit Wall Status Pill — icons on static completed/failed states, dot ONLY while live running
   if (race.status === "completed") {
-    els.raceStatusBanner.className = "status-pill status-pass";
     const passed = race.lanes.filter((l) => l.status === "passed").length;
-    els.raceStatusText.textContent = `Finished · ${passed}/${race.fork_count} passed`;
+    els.raceStatusBanner.dataset.tone = "success";
+    els.raceStatusBanner.innerHTML = `${ICON_CHECK_12}<span id="race-status-text">Finished · ${passed}/${race.fork_count} passed</span>`;
   } else if (race.status === "failed") {
-    els.raceStatusBanner.className = "status-pill status-fail";
-    els.raceStatusText.textContent = "Race failed";
+    els.raceStatusBanner.dataset.tone = "error";
+    els.raceStatusBanner.innerHTML = `${ICON_ALERT_12}<span id="race-status-text">Race failed</span>`;
   } else {
-    els.raceStatusBanner.className = "status-pill status-run";
-    els.raceStatusText.textContent =
+    const runMsg =
       race.status === "booting"
-        ? "Booting base Firecracker VM..."
+        ? "Booting base Firecracker VM…"
         : race.status === "forking"
-          ? `Forking ${race.fork_count} microVMs...`
-          : `Racing ${race.fork_count} parallel strategies...`;
+          ? `Forking ${race.fork_count} microVMs…`
+          : `Racing ${race.fork_count} parallel strategies…`;
+    els.raceStatusBanner.dataset.tone = "brand";
+    els.raceStatusBanner.innerHTML = `<span class="b3-live-dot is-brand" aria-hidden="true"></span><span id="race-status-text">${escapeHtml(runMsg)}</span>`;
   }
 
   if (race.error_message) {
@@ -490,17 +625,16 @@ function renderRace(race) {
   els.btnExportMd.disabled = false;
   els.btnExportJson.disabled = false;
 
-  // Render lane columns
+  // Render 5 lane cards with identical header height
   els.laneGrid.innerHTML = race.lanes.map((lane) => renderLaneCardHtml(lane)).join("");
-  scrollActiveTerminals();
+  if (isRunning) {
+    scrollActiveTerminals();
+  }
 
   // Show diff workbench if any lane has candidate code
   const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
   if (lanesWithCode.length > 0) {
-    if (
-      !state.activeDiffLaneId ||
-      !lanesWithCode.some((l) => l.id === state.activeDiffLaneId)
-    ) {
+    if (!state.activeDiffLaneId || !lanesWithCode.some((l) => l.id === state.activeDiffLaneId)) {
       state.activeDiffLaneId = race.winner_lane_id || lanesWithCode[0].id;
     }
     renderDiffSection(race);
@@ -516,27 +650,10 @@ function renderRace(race) {
 }
 
 function renderLaneCardHtml(lane) {
-  const pill = statusPillMeta(lane);
-  const isActive = ["forked", "thinking", "retrying", "testing"].includes(lane.status);
-  const classes = [
-    "lane-col",
-    isActive ? "is-active" : "",
-    lane.status === "passed" ? "is-passed" : "",
-    lane.status === "failed" ? "is-failed" : "",
-    lane.is_winner ? "is-winner" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  const logsHtml =
-    lane.logs && lane.logs.length > 0
-      ? lane.logs
-          .map(
-            (entry) =>
-              `<span class="term-line term-${escapeHtml(entry.stream)}">${escapeHtml(entry.text)}</span>`,
-          )
-          .join("\n")
-      : `<span class="term-line term-system">Waiting for microVM fork...</span>`;
+  const classes = ["lane-col", lane.is_winner ? "is-winner" : ""].filter(Boolean).join(" ");
+  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
+  const isFail = lane.status === "failed" || (lane.exit_code !== null && lane.exit_code !== 0);
+  const termToneClass = isFail ? " is-fail-output" : isPass ? " is-pass-output" : "";
 
   const elapsedVal =
     lane.total_ms !== null
@@ -549,21 +666,15 @@ function renderLaneCardHtml(lane) {
 
   return `
     <article class="${classes}" data-lane-id="${escapeHtml(lane.id)}">
-      <div class="lane-rail"><div class="lane-rail-fill"></div></div>
-      ${
-        lane.is_winner
-          ? `<div class="lane-winner-banner"><span>P1 · FASTEST PASS</span><span>${escapeHtml(formatMs(lane.total_ms))}</span></div>`
-          : ""
-      }
       <div class="lane-head">
         <div class="lane-head-top">
-          <span class="lane-num">LANE 0${lane.lane_index + 1} · T=${lane.temperature}</span>
-          <span class="status-pill ${pill.cls}"><span class="status-dot"></span>${escapeHtml(pill.label)}</span>
+          <span class="lane-num tabular-nums">Lane 0${lane.lane_index + 1} · T=${lane.temperature}</span>
+          ${renderLanePill(lane)}
         </div>
-        <div class="lane-title">${escapeHtml(lane.strategy_label)}</div>
+        <div class="lane-title" title="${escapeHtml(lane.strategy_label)}">${escapeHtml(lane.strategy_label)}</div>
         <div class="lane-sbx">
           <span class="lane-sbx-id" title="${escapeHtml(lane.sandbox_id || "")}">${escapeHtml(formatShortSandbox(lane.sandbox_id))}</span>
-          <span class="tabular-nums">att ${lane.attempt}/${lane.max_attempts}</span>
+          <span class="tabular-nums">Attempt ${lane.attempt}/${lane.max_attempts}</span>
         </div>
       </div>
 
@@ -582,22 +693,22 @@ function renderLaneCardHtml(lane) {
         </div>
       </div>
 
-      <div class="lane-terminal" data-lane-terminal="${escapeHtml(lane.id)}">${logsHtml}</div>
+      <div class="lane-terminal${termToneClass}" data-lane-terminal="${escapeHtml(lane.id)}">${buildCompactTerminalHtml(lane)}</div>
 
       <div class="lane-footer">
         <span class="diff-stat-chip tabular-nums">
           ${
             hasPatch
               ? `<span class="stat-add">+${lane.diff_additions}</span><span class="stat-del">-${lane.diff_deletions}</span>`
-              : `<span class="mono-subtle">no patch yet</span>`
+              : `<span class="mono-subtle">No patch yet</span>`
           }
         </span>
         <div class="lane-actions">
-          <button type="button" class="btn btn-ghost btn-xs" data-action="inspect-lane" data-lane-id="${escapeHtml(lane.id)}" ${hasPatch ? "" : "disabled"}>
-            Diff
+          <button type="button" class="b3-btn b3-btn-raised" data-size="xs" data-action="inspect-lane" data-lane-id="${escapeHtml(lane.id)}" ${hasPatch ? "" : "disabled"}>
+            ${ICON_DIFF_12}<span>Diff</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-xs" data-action="copy-lane" data-lane-id="${escapeHtml(lane.id)}" ${hasPatch ? "" : "disabled"}>
-            Copy
+          <button type="button" class="b3-btn b3-btn-raised" data-size="xs" data-action="copy-lane" data-lane-id="${escapeHtml(lane.id)}" ${hasPatch ? "" : "disabled"}>
+            ${ICON_COPY_12}<span>Copy</span>
           </button>
         </div>
       </div>
@@ -609,13 +720,19 @@ function appendLogDomOnly(laneId, entry) {
   const term = els.laneGrid.querySelector(`[data-lane-terminal="${CSS.escape(laneId)}"]`);
   if (!term) return;
   const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
-  const span = document.createElement("span");
-  span.className = `term-line term-${entry.stream}`;
-  span.textContent = entry.text;
-  if (term.childNodes.length > 0) {
-    term.appendChild(document.createTextNode("\n"));
+  const lines = String(entry.text ?? "")
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .filter((l) => l.trim() && !/^-{10,}$/.test(l.trim()));
+  for (const line of lines) {
+    const span = document.createElement("span");
+    span.className = `term-line term-${entry.stream}`;
+    span.textContent = line.trimEnd();
+    if (term.childNodes.length > 0) {
+      term.appendChild(document.createTextNode("\n"));
+    }
+    term.appendChild(span);
   }
-  term.appendChild(span);
   if (nearBottom) {
     term.scrollTop = term.scrollHeight;
   }
@@ -656,14 +773,14 @@ function stopElapsedLoop() {
   }
 }
 
-// ---------------- Diff Rendering (Unified & Side-by-Side) ----------------
+// ---------------- Diff Rendering ----------------
 function renderDiffSection(race) {
   els.diffSection.hidden = false;
   const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
   els.diffLaneTabs.innerHTML = lanesWithCode
     .map((lane) => {
       const selected = lane.id === state.activeDiffLaneId;
-      const badge = lane.is_winner ? "P1" : lane.status === "passed" ? "PASS" : "FAIL";
+      const badge = lane.is_winner ? "P1" : lane.status === "passed" ? "Pass" : "Fail";
       return `
         <button
           type="button"
@@ -673,7 +790,7 @@ function renderDiffSection(race) {
           aria-selected="${selected ? "true" : "false"}"
         >
           <span>L0${lane.lane_index + 1} ${escapeHtml(lane.strategy_short)}</span>
-          <span class="mono-badge">${badge}</span>
+          <span class="tab-badge">${badge}</span>
         </button>
       `;
     })
@@ -684,10 +801,10 @@ function renderDiffSection(race) {
 
   els.diffMetaStrip.innerHTML = `
     <span><strong>${escapeHtml(activeLane.strategy_label)}</strong></span>
-    <span>Exit code: <strong>${activeLane.exit_code ?? "--"}</strong></span>
-    <span>Total: <strong>${formatMs(activeLane.total_ms)}</strong></span>
-    <span>Tests: <strong>${formatMs(activeLane.exec_ms)}</strong></span>
-    <span>Delta: <strong class="stat-add">+${activeLane.diff_additions}</strong> / <strong class="stat-del">-${activeLane.diff_deletions}</strong></span>
+    <span>Exit code <strong>${activeLane.exit_code ?? "--"}</strong></span>
+    <span>Total <strong>${formatMs(activeLane.total_ms)}</strong></span>
+    <span>Tests <strong>${formatMs(activeLane.exec_ms)}</strong></span>
+    <span>Delta <strong class="stat-add">+${activeLane.diff_additions}</strong> / <strong class="stat-del">-${activeLane.diff_deletions}</strong></span>
   `;
 
   els.diffViewport.innerHTML = buildDiffMarkup(race.source_code, activeLane, state.diffMode);
@@ -697,10 +814,7 @@ function buildDiffMarkup(originalSource, lane, mode) {
   if (mode === "source") {
     const lines = String(lane.candidate_code || "").split("\n");
     const rows = lines
-      .map(
-        (line, idx) =>
-          `<tr><td class="diff-lineno">${idx + 1}</td><td>${escapeHtml(line)}</td></tr>`,
-      )
+      .map((line, idx) => `<tr><td class="diff-lineno">${idx + 1}</td><td>${escapeHtml(line)}</td></tr>`)
       .join("");
     return `<table class="diff-table"><tbody>${rows}</tbody></table>`;
   }
@@ -719,7 +833,6 @@ function buildDiffMarkup(originalSource, lane, mode) {
     return `<table class="diff-table"><tbody>${rows}</tbody></table>`;
   }
 
-  // Side-by-side view comparing original buggy source against candidate patch
   const beforeLines = String(originalSource || "").replace(/\r\n/g, "\n").split("\n");
   const afterLines = String(lane.candidate_code || "").replace(/\r\n/g, "\n").split("\n");
   const delSet = new Set();
@@ -766,7 +879,7 @@ function buildDiffMarkup(originalSource, lane, mode) {
   return `
     <div class="split-diff-grid">
       <div class="split-pane">
-        <div class="split-pane-head">Original buggy source (${beforeLines.length} lines)</div>
+        <div class="split-pane-head">Original source (${beforeLines.length} lines)</div>
         <table class="diff-table"><tbody>${leftRows}</tbody></table>
       </div>
       <div class="split-pane">
@@ -784,7 +897,7 @@ function openDiffDialog(laneId) {
   if (!lane || !lane.candidate_code) return;
 
   state.modalLaneId = lane.id;
-  els.diffDialogEyebrow.textContent = `LANE 0${lane.lane_index + 1} · ${lane.is_winner ? "P1 WINNER" : lane.status.toUpperCase()}`;
+  els.diffDialogEyebrow.textContent = `Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "P1 winner" : lane.status}`;
   els.diffDialogTitle.textContent = `${lane.strategy_label} — ${race.title}`;
   renderModalDiffBody();
   els.diffDialog.showModal();
@@ -809,9 +922,9 @@ function openTimingDialog() {
 
   els.timingDialogBody.innerHTML = `
     <p class="preset-description" style="margin-bottom:14px">
-      Raw HTTP <code>Server-Timing</code> phases reported by B3IQ during <code>POST /v1/sandboxes/${escapeHtml(
+      HTTP <code>Server-Timing</code> phases reported during <code>POST /v1/sandboxes/${escapeHtml(
         formatShortSandbox(race.base_sandbox_id),
-      )}/fork</code> (${race.fork_count}x microVMs).
+      )}/fork</code> (${race.fork_count}× microVMs).
     </p>
     <div class="timing-list tabular-nums">
       ${race.fork_timing
@@ -820,7 +933,7 @@ function openTimingDialog() {
           return `
             <div class="timing-row">
               <div class="timing-row-top">
-                <span>${escapeHtml(phase.name)}</span>
+                <span class="mono">${escapeHtml(phase.name)}</span>
                 <strong>${phase.dur_ms.toFixed(2)} ms</strong>
               </div>
               <div class="timing-bar-bg">
@@ -864,7 +977,7 @@ async function launchRace(event) {
 
   closeActiveStream();
   els.btnLaunch.disabled = true;
-  els.btnLaunchLabel.textContent = "Launching...";
+  els.btnLaunchLabel.textContent = "Launching…";
 
   try {
     const res = await fetch("./api/races", {
@@ -895,7 +1008,7 @@ async function launchRace(event) {
     showFormError(err instanceof Error ? err.message : "Failed to launch race");
   } finally {
     els.btnLaunch.disabled = false;
-    updateForkSliderUI();
+    updateForkCountUI();
   }
 }
 
@@ -1033,7 +1146,6 @@ function attachRaceStream(raceId) {
     }
   };
 
-  // Lightweight polling fallback guarantees real-time pit-wall updates even through SSE-buffering proxies.
   state.pollTimer = setInterval(async () => {
     try {
       const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
@@ -1049,7 +1161,7 @@ function attachRaceStream(raceId) {
         void loadHistory();
       }
     } catch {
-      // ignore transient poll failures while SSE is active
+      // ignore transient poll failures
     }
   }, 450);
 }
@@ -1068,7 +1180,6 @@ async function loadHistory() {
     renderHistoryTable(races);
     return races;
   } catch {
-    // Keep existing UI state on transient refresh errors.
     return [];
   }
 }
@@ -1076,19 +1187,19 @@ async function loadHistory() {
 function renderStats(stats) {
   els.statsStrip.innerHTML = `
     <div class="stat-mini">
-      <span class="eyebrow">AVG BASE BOOT</span>
+      <span class="b3-label">Avg base boot</span>
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.avg_boot_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="eyebrow">AVG 5x FORK</span>
-      <span class="stat-mini-val" style="color:var(--b3-blue)">${escapeHtml(formatMs(stats.avg_fork_ms))}</span>
+      <span class="b3-label">Avg 5× fork</span>
+      <span class="stat-mini-val is-accent">${escapeHtml(formatMs(stats.avg_fork_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="eyebrow">FASTEST FORK</span>
+      <span class="b3-label">Fastest fork</span>
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.fastest_fork_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="eyebrow">FASTEST WIN</span>
+      <span class="b3-label">Fastest win</span>
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.fastest_pass_ms))}</span>
     </div>
   `;
@@ -1109,14 +1220,14 @@ function renderStrategyChart(rows) {
         <div class="chart-row">
           <div class="chart-row-head">
             <strong>${escapeHtml(row.strategy_label)}</strong>
-            <span class="mono-subtle tabular-nums">
+            <span class="b3-label tabular-nums">
               ${row.wins}W / ${row.passes}P of ${row.races} (${winPct}% win · avg ${escapeHtml(formatMs(row.avg_total_ms))})
             </span>
           </div>
           <svg class="chart-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(row.strategy_label)} win rate ${winPct} percent">
             <rect x="0" y="0" width="100" height="6" rx="2" fill="var(--app-tbg)" />
-            <rect x="0" y="0" width="${passPct}" height="6" rx="2" fill="var(--status-pass)" opacity="0.35" />
-            <rect x="0" y="0" width="${winPct}" height="6" rx="2" fill="var(--b3-blue)" />
+            <rect x="0" y="0" width="${passPct}" height="6" rx="2" fill="var(--hp4-data-mass)" opacity="0.35" />
+            <rect x="0" y="0" width="${winPct}" height="6" rx="2" fill="var(--hp4-accent)" />
           </svg>
         </div>
       `;
@@ -1127,7 +1238,7 @@ function renderStrategyChart(rows) {
 function renderHistoryTable(races) {
   if (!races.length) {
     els.racesTbody.innerHTML =
-      '<tr><td colspan="7" class="empty-cell">No races recorded yet. Launch a 5x fork race above.</td></tr>';
+      '<tr><td colspan="7" class="empty-cell">No races recorded yet. Launch a 5× fork race above.</td></tr>';
     return;
   }
 
@@ -1142,14 +1253,16 @@ function renderHistoryTable(races) {
       return `
         <tr class="${selected}" data-race-id="${escapeHtml(r.id)}">
           <th scope="row" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</th>
-          <td class="mono-subtle">${r.language === "python" ? "PY" : "JS"}</td>
-          <td class="tabular-nums mono-subtle">${escapeHtml(formatMs(r.boot_ms))}</td>
-          <td class="tabular-nums" style="font-family:var(--font-mono);color:var(--b3-blue);font-weight:600">${escapeHtml(formatMs(r.fork_ms))}</td>
+          <td class="mono-subtle">${r.language === "python" ? "Python" : "Node"}</td>
+          <td class="tabular-nums">${escapeHtml(formatMs(r.boot_ms))}</td>
+          <td class="tabular-nums" style="color:var(--hp4-accent-text);font-weight:600">${escapeHtml(formatMs(r.fork_ms))}</td>
           <td>${escapeHtml(winnerLabel)}</td>
-          <td class="tabular-nums mono-subtle">${r.passed_count}/${r.fork_count}</td>
+          <td class="tabular-nums">${r.passed_count}/${r.fork_count}</td>
           <td>
-            <button type="button" class="btn btn-ghost btn-xs" data-action="load-race" data-race-id="${escapeHtml(r.id)}">Replay</button>
-            <button type="button" class="btn btn-danger-soft btn-xs" data-action="delete-race" data-race-id="${escapeHtml(r.id)}">Delete</button>
+            <div class="row-actions">
+              <button type="button" class="b3-btn b3-btn-raised" data-size="xs" data-action="load-race" data-race-id="${escapeHtml(r.id)}">Replay</button>
+              <button type="button" class="b3-btn b3-btn-danger-quiet row-del-btn" data-size="xs" data-action="delete-race" data-race-id="${escapeHtml(r.id)}">Delete</button>
+            </div>
           </td>
         </tr>
       `;
@@ -1191,7 +1304,7 @@ async function deleteRaceById(raceId) {
     if (state.currentRace?.id === raceId) {
       state.currentRace = null;
       els.diffSection.hidden = true;
-      renderIdleLanes();
+      updateForkCountUI();
     }
     showToast("Race deleted");
     await loadHistory();
@@ -1212,7 +1325,7 @@ function exportRaceMarkdown() {
     `- Model: \`${race.model}\``,
     `- Runtime: \`${race.language}\``,
     `- Base MicroVM Boot: **${formatMs(race.boot_ms)}**`,
-    `- ${race.fork_count}x Firecracker Fork (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
+    `- ${race.fork_count}× Firecracker Fork (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
     `- Teardown: ${race.sandboxes_cleaned}/${race.sandboxes_total} VMs cleaned in ${formatMs(race.cleanup_ms)}`,
     `- Winner: **${race.winner_strategy || "None"}** (${formatMs(race.winner_total_ms)})`,
     "",
@@ -1256,9 +1369,12 @@ function bindEvents() {
   els.selectLanguage.addEventListener("change", updateEditorMeta);
   els.inputSource.addEventListener("input", updateEditorMeta);
   els.inputTest.addEventListener("input", updateEditorMeta);
-  els.inputForkCount.addEventListener("input", updateForkSliderUI);
 
-  // Support Tab indentation in code editors
+  els.forkCountSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-fork-count]");
+    if (btn) setForkCount(Number(btn.dataset.forkCount));
+  });
+
   for (const editor of [els.inputSource, els.inputTest]) {
     editor.addEventListener("keydown", (e) => {
       if (e.key === "Tab") {
@@ -1316,7 +1432,9 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       state.diffMode = btn.dataset.diffMode;
       for (const b of document.querySelectorAll("[data-diff-mode]")) {
-        b.classList.toggle("is-active", b === btn);
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
       }
       if (state.currentRace) renderDiffSection(state.currentRace);
     });
@@ -1326,7 +1444,9 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       state.modalDiffMode = btn.dataset.modalDiffMode;
       for (const b of document.querySelectorAll("[data-modal-diff-mode]")) {
-        b.classList.toggle("is-active", b === btn);
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
       }
       renderModalDiffBody();
     });
@@ -1357,7 +1477,6 @@ function bindEvents() {
     }
   });
 
-  // Keyboard shortcuts: Cmd/Ctrl + Enter launches a race; H jumps to history
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !els.btnLaunch.disabled) {
       e.preventDefault();
@@ -1382,6 +1501,6 @@ function bindEvents() {
 // ---------------- Bootstrap ----------------
 installDialogFallbacks();
 bindEvents();
-updateForkSliderUI();
+setForkCount(5);
 void fetchHealth();
 void loadInitialData();
