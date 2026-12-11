@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      try {
+        var savedScheme = localStorage.getItem("color-scheme");
+        if (savedScheme === "dark" || savedScheme === "light") {
+          document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+        }
+      } catch (_) {}
+    </script>
+    <title>B3IQ Fork Arena — Parallel Speculative Code Solver</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#pit-wall">Skip to racing pit wall</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="6" fill="currentColor" opacity="0.12" />
+            <circle cx="7.5" cy="16" r="2.6" fill="currentColor" />
+            <path d="M10.2 16H15.5M15.5 16L22.2 8.8M15.5 16H23.2M15.5 16L22.2 23.2" stroke="var(--b3-blue)" stroke-width="2.1" stroke-linecap="round" />
+            <circle cx="23.4" cy="8.8" r="2.1" fill="var(--status-pass)" />
+            <circle cx="24.5" cy="16" r="2.1" fill="var(--b3-blue)" />
+            <circle cx="23.4" cy="23.2" r="2.1" fill="currentColor" />
+          </svg>
+          <div class="brand-text">
+            <span class="eyebrow">B3IQ FIRECRACKER TELEMETRY</span>
+            <h1>Fork Arena</h1>
+          </div>
+        </div>
+
+        <div class="topbar-meta">
+          <span id="runtime-pill" class="status-pill status-neutral" title="B3IQ node connection status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="runtime-label">Connecting...</span>
+          </span>
+
+          <button
+            type="button"
+            id="btn-history-jump"
+            class="btn btn-ghost btn-compact"
+            title="Jump to strategy leaderboard and race history (H)"
+          >
+            History <span id="history-count-badge" class="mono-badge">0</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-theme-toggle"
+            class="btn btn-ghost btn-icon"
+            aria-label="Toggle color theme"
+            title="Switch between dark and light theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.6" />
+              <path d="M10 2.5V4.2M10 15.8V17.5M2.5 10H4.2M15.8 10H17.5M4.7 4.7L5.9 5.9M14.1 14.1L15.3 15.3M15.3 4.7L14.1 5.9M5.9 14.1L4.7 15.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M15.8 12.2A6.5 6.5 0 0 1 7.8 4.2a6.5 6.5 0 1 0 8 8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+            <span class="sr-only theme-label-light">Switch to light theme</span>
+            <span class="sr-only theme-label-dark">Switch to dark theme</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- F1 Pit Wall KPI Telemetry Ribbon -->
+      <section class="kpi-ribbon" aria-label="Race telemetry metrics">
+        <div class="kpi-tile">
+          <div class="kpi-head">
+            <span class="eyebrow">BASE MICROVM BOOT</span>
+            <span id="kpi-base-id" class="mono-subtle">standby</span>
+          </div>
+          <div class="kpi-value tabular-nums" id="kpi-boot-ms">--<span class="kpi-unit">ms</span></div>
+          <div class="kpi-sub tabular-nums" id="kpi-seed-sub">1 base VM · egress deny · 0 secrets</div>
+        </div>
+
+        <div class="kpi-tile kpi-tile-primary">
+          <div class="kpi-head">
+            <span class="eyebrow" id="kpi-fork-heading">5x FIRECRACKER FORK</span>
+            <span id="kpi-fork-mode" class="mode-tag">COW FORK</span>
+          </div>
+          <div class="kpi-value tabular-nums" id="kpi-fork-ms">--<span class="kpi-unit">ms</span></div>
+          <div class="kpi-sub">
+            <span id="kpi-fork-sub">Copy-on-write memory + disk clone</span>
+            <button type="button" id="btn-timing-drawer" class="inline-link" hidden>Server-Timing</button>
+          </div>
+        </div>
+
+        <div class="kpi-tile">
+          <div class="kpi-head">
+            <span class="eyebrow">ACTIVE MICROVMS</span>
+            <span id="kpi-vm-badge" class="mono-subtle">idle</span>
+          </div>
+          <div class="kpi-value tabular-nums" id="kpi-active-vms">0</div>
+          <div class="kpi-sub tabular-nums" id="kpi-cleanup-sub">Guaranteed automatic teardown</div>
+        </div>
+
+        <div class="kpi-tile">
+          <div class="kpi-head">
+            <span class="eyebrow">WINNING STRATEGY</span>
+            <span id="kpi-win-attempt" class="mono-subtle">--</span>
+          </div>
+          <div class="kpi-value kpi-value-text" id="kpi-winner-name">Standby</div>
+          <div class="kpi-sub tabular-nums" id="kpi-winner-sub">Fastest lane with exit code 0 wins</div>
+        </div>
+      </section>
+
+      <!-- Challenge Configuration Deck -->
+      <section class="panel deck-panel" aria-labelledby="deck-heading">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <span class="eyebrow">CHALLENGE BENCHMARK</span>
+            <h2 id="deck-heading">Select a failing benchmark or paste your own code + test suite</h2>
+          </div>
+          <div class="panel-actions">
+            <button type="button" id="btn-toggle-editors" class="btn btn-ghost btn-compact" aria-expanded="true" aria-controls="editor-grid">
+              Collapse editors
+            </button>
+            <button type="button" id="btn-reset-preset" class="btn btn-ghost btn-compact" title="Restore original buggy code for active preset">
+              Reset code
+            </button>
+          </div>
+        </div>
+
+        <div id="preset-bar" class="preset-bar" role="tablist" aria-label="Benchmark presets"></div>
+        <p id="preset-description" class="preset-description"></p>
+
+        <form id="race-form" class="race-controls" novalidate>
+          <div class="control-group control-title">
+            <label for="input-title">Challenge title</label>
+            <input id="input-title" name="title" type="text" maxlength="120" required autocomplete="off" />
+          </div>
+
+          <div class="control-group control-lang">
+            <label for="select-language">Runtime</label>
+            <select id="select-language" name="language">
+              <option value="python">Python 3.12 (unittest)</option>
+              <option value="javascript">Node 24 (node:test)</option>
+            </select>
+          </div>
+
+          <div class="control-group control-forks">
+            <div class="slider-label-row">
+              <label for="input-fork-count">Parallel forks</label>
+              <output id="fork-count-output" for="input-fork-count" class="tabular-nums">5 VMs</output>
+            </div>
+            <input id="input-fork-count" name="fork_count" type="range" min="2" max="5" step="1" value="5" />
+          </div>
+
+          <div class="control-group control-launch">
+            <button type="submit" id="btn-launch" class="btn btn-primary">
+              <span class="btn-label" id="btn-launch-label">Launch 5x Fork Race</span>
+              <kbd class="kbd-hint" aria-hidden="true">&#8984;&#9166;</kbd>
+            </button>
+          </div>
+        </form>
+
+        <div id="form-error" class="inline-alert" role="alert" hidden></div>
+
+        <div id="editor-grid" class="editor-grid">
+          <div class="editor-pane">
+            <div class="editor-header">
+              <span class="mono-filename" id="source-filename-label">solution.py</span>
+              <span class="mono-subtle tabular-nums" id="source-lines-label">0 lines</span>
+            </div>
+            <textarea
+              id="input-source"
+              name="source_code"
+              class="code-editor"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              aria-label="Buggy source code"
+              rows="14"
+            ></textarea>
+          </div>
+
+          <div class="editor-pane">
+            <div class="editor-header">
+              <span class="mono-filename" id="test-filename-label">test_solution.py</span>
+              <span class="mono-subtle tabular-nums" id="test-lines-label">0 lines</span>
+            </div>
+            <textarea
+              id="input-test"
+              name="test_code"
+              class="code-editor"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              aria-label="Unit test suite"
+              rows="14"
+            ></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live 5-Lane Racing Pit Wall -->
+      <section id="pit-wall" class="panel pit-panel" aria-labelledby="pit-heading">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <span class="eyebrow">SPECULATIVE EXECUTION GRID</span>
+            <h2 id="pit-heading">5-Lane Racing Pit Wall</h2>
+          </div>
+          <div class="pit-toolbar">
+            <span id="race-status-banner" class="status-pill status-neutral">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="race-status-text">Ready to launch</span>
+            </span>
+            <button type="button" id="btn-export-md" class="btn btn-ghost btn-compact" disabled>Export MD</button>
+            <button type="button" id="btn-export-json" class="btn btn-ghost btn-compact" disabled>Export JSON</button>
+          </div>
+        </div>
+
+        <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
+
+        <div id="lane-grid" class="lane-grid" style="--lanes: 5" aria-live="polite"></div>
+      </section>
+
+      <!-- Winning Patch & Diff Comparison Workbench -->
+      <section id="diff-section" class="panel diff-panel" aria-labelledby="diff-heading" hidden>
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <span class="eyebrow">PATCH INSPECTOR</span>
+            <h2 id="diff-heading">Winning Diff &amp; Strategy Comparison</h2>
+          </div>
+          <div class="diff-controls">
+            <div class="segmented" role="group" aria-label="Diff view mode">
+              <button type="button" class="seg-btn is-active" data-diff-mode="split">Side-by-side</button>
+              <button type="button" class="seg-btn" data-diff-mode="unified">Unified</button>
+            </div>
+            <button type="button" id="btn-copy-patch" class="btn btn-secondary btn-compact">Copy patched code</button>
+            <button type="button" id="btn-open-diff-modal" class="btn btn-ghost btn-compact">Expand</button>
+          </div>
+        </div>
+
+        <div id="diff-lane-tabs" class="diff-lane-tabs" role="tablist" aria-label="Select lane patch"></div>
+        <div id="diff-meta-strip" class="diff-meta-strip tabular-nums"></div>
+        <div id="diff-viewport" class="diff-viewport"></div>
+      </section>
+
+      <!-- Strategy Leaderboard & Historical Race Log -->
+      <section id="history-section" class="history-layout" aria-labelledby="history-heading">
+        <div class="panel leaderboard-panel">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <span class="eyebrow">STRATEGY WIN RATE</span>
+              <h2 id="leaderboard-heading">Strategy Leaderboard</h2>
+            </div>
+          </div>
+          <div id="stats-strip" class="stats-strip tabular-nums"></div>
+          <div id="strategy-chart" class="strategy-chart" aria-label="Strategy win rate chart"></div>
+        </div>
+
+        <div class="panel races-panel">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <span class="eyebrow">SQLITE PERSISTED LOG</span>
+              <h2 id="history-heading">Recent Fork Races</h2>
+            </div>
+            <button type="button" id="btn-refresh-history" class="btn btn-ghost btn-compact">Refresh</button>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="history-table-caption" class="table-wrapper">
+            <table class="races-table">
+              <caption id="history-table-caption" class="sr-only">Historical Fork Arena races persisted in SQLite</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Challenge</th>
+                  <th scope="col">Lang</th>
+                  <th scope="col">Boot</th>
+                  <th scope="col">Fork</th>
+                  <th scope="col">Winner</th>
+                  <th scope="col">Passed</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="races-tbody">
+                <tr>
+                  <td colspan="7" class="empty-cell">No races recorded yet. Launch a 5x fork race above.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Native Modal Dialog for Full-Screen Diff / Lane Trace Inspection -->
+    <dialog id="diff-dialog" class="arena-dialog" closedby="any" aria-labelledby="diff-dialog-title">
+      <div class="dialog-shell">
+        <div class="dialog-header">
+          <div>
+            <span class="eyebrow" id="diff-dialog-eyebrow">LANE PATCH</span>
+            <h1 id="diff-dialog-title">Patch Diff</h1>
+          </div>
+          <form method="dialog">
+            <button type="submit" value="close" class="btn btn-ghost btn-compact" autofocus>Close</button>
+          </form>
+        </div>
+        <div class="dialog-toolbar">
+          <div class="segmented" role="group" aria-label="Modal diff view mode">
+            <button type="button" class="seg-btn is-active" data-modal-diff-mode="split">Side-by-side</button>
+            <button type="button" class="seg-btn" data-modal-diff-mode="unified">Unified</button>
+            <button type="button" class="seg-btn" data-modal-diff-mode="source">Full source</button>
+          </div>
+          <button type="button" id="btn-modal-copy" class="btn btn-secondary btn-compact">Copy patched code</button>
+        </div>
+        <div id="diff-dialog-body" class="dialog-body"></div>
+      </div>
+    </dialog>
+
+    <!-- Native Modal Dialog for Firecracker Server-Timing Phase Breakdown -->
+    <dialog id="timing-dialog" class="arena-dialog arena-dialog-sm" closedby="any" aria-labelledby="timing-dialog-title">
+      <div class="dialog-shell">
+        <div class="dialog-header">
+          <div>
+            <span class="eyebrow">FIRECRACKER MICROVM TELEMETRY</span>
+            <h1 id="timing-dialog-title">Fork Server-Timing Breakdown</h1>
+          </div>
+          <form method="dialog">
+            <button type="submit" value="close" class="btn btn-ghost btn-compact" autofocus>Close</button>
+          </form>
+        </div>
+        <div id="timing-dialog-body" class="dialog-body"></div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

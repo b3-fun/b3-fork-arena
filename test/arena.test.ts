@@ -1,0 +1,551 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { createApp } from "../src/app.ts";
+import { ForkArenaEngine } from "../src/arena.ts";
+import { HttpB3IQClient, parseServerTiming } from "../src/b3iq.ts";
+import { loadConfig } from "../src/config.ts";
+import { ArenaDB } from "../src/db.ts";
+import { createUnifiedDiff } from "../src/diff.ts";
+import { DEMO_REFERENCE_SOLUTIONS, PRESET_CHALLENGES } from "../src/presets.ts";
+import { extractCodeFromCompletion } from "../src/strategies.ts";
+import type { RaceRecord } from "../src/types.ts";
+
+interface MockB3IQState {
+  createdSandboxes: Array<{ id: string; body: Record<string, unknown> }>;
+  writtenFiles: Array<{ id: string; path: string; content: string }>;
+  forkRequests: Array<{ baseId: string; count: number }>;
+  execCalls: Array<{ id: string; cmd: string[] }>;
+  inferCalls: Array<{ messagesCount: number; system: string }>;
+  deletedSandboxes: string[];
+  forkStatusOverride: number | null;
+  inferFailAll: boolean;
+  failOnceStrategyMatch: string | null;
+}
+
+function createMockB3IQServer() {
+  let seq = 0;
+  const filesBySandbox = new Map<string, Map<string, string>>();
+  const state: MockB3IQState = {
+    createdSandboxes: [],
+    writtenFiles: [],
+    forkRequests: [],
+    execCalls: [],
+    inferCalls: [],
+    deletedSandboxes: [],
+    forkStatusOverride: null,
+    inferFailAll: false,
+    failOnceStrategyMatch: "Strategy 2",
+  };
+
+  const reset = () => {
+    state.createdSandboxes.length = 0;
+    state.writtenFiles.length = 0;
+    state.forkRequests.length = 0;
+    state.execCalls.length = 0;
+    state.inferCalls.length = 0;
+    state.deletedSandboxes.length = 0;
+    state.forkStatusOverride = null;
+    state.inferFailAll = false;
+    state.failOnceStrategyMatch = "Strategy 2";
+    filesBySandbox.clear();
+  };
+
+  const readBody = async (req: http.IncomingMessage): Promise<string> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = url.pathname;
+    const method = req.method ?? "GET";
+
+    // POST /v1/sandboxes
+    if (method === "POST" && pathname === "/v1/sandboxes") {
+      const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+      seq += 1;
+      const id = `sbx_mock_${seq}`;
+      filesBySandbox.set(id, new Map());
+      state.createdSandboxes.push({ id, body });
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id,
+          object: "sandbox",
+          status: "running",
+          forkable: Boolean(body.forkable),
+          metadata: body.metadata ?? null,
+        }),
+      );
+      return;
+    }
+
+    // PUT /v1/sandboxes/:id/files
+    const fileMatch = /^\/v1\/sandboxes\/([^/]+)\/files$/.exec(pathname);
+    if (method === "PUT" && fileMatch) {
+      const id = decodeURIComponent(fileMatch[1]);
+      const filePath = url.searchParams.get("path") ?? "";
+      const content = await readBody(req);
+      const map = filesBySandbox.get(id) ?? new Map();
+      map.set(filePath, content);
+      filesBySandbox.set(id, map);
+      state.writtenFiles.push({ id, path: filePath, content });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ name: path.basename(filePath), path: filePath, type: "file", size: content.length }));
+      return;
+    }
+
+    // POST /v1/sandboxes/:id/fork
+    const forkMatch = /^\/v1\/sandboxes\/([^/]+)\/fork$/.exec(pathname);
+    if (method === "POST" && forkMatch) {
+      const baseId = decodeURIComponent(forkMatch[1]);
+      const body = JSON.parse(await readBody(req)) as { count?: number };
+      const count = body.count ?? 1;
+      state.forkRequests.push({ baseId, count });
+
+      if (state.forkStatusOverride !== null) {
+        res.writeHead(state.forkStatusOverride, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: state.forkStatusOverride === 501 ? "not_implemented" : "fork_unavailable",
+            detail: "Fork disabled in mock",
+          }),
+        );
+        return;
+      }
+
+      const parentFiles = filesBySandbox.get(baseId) ?? new Map();
+      const data = Array.from({ length: count }, () => {
+        seq += 1;
+        const forkId = `sbx_fork_${seq}`;
+        filesBySandbox.set(forkId, new Map(parentFiles));
+        return { id: forkId, object: "sandbox", status: "running", forkable: true };
+      });
+
+      await new Promise((r) => setTimeout(r, 12));
+      res.writeHead(201, {
+        "content-type": "application/json",
+        "server-timing": "pause;dur=0.25, snapshot;dur=12.4, resume;dur=0.11, restore;dur=19.2, bind;dur=3.1, total;dur=35.06",
+      });
+      res.end(JSON.stringify({ object: "list", data, next_cursor: null }));
+      return;
+    }
+
+    // POST /v1/sandboxes/:id/exec
+    const execMatch = /^\/v1\/sandboxes\/([^/]+)\/exec$/.exec(pathname);
+    if (method === "POST" && execMatch) {
+      const id = decodeURIComponent(execMatch[1]);
+      const body = JSON.parse(await readBody(req)) as { cmd: string[] };
+      state.execCalls.push({ id, cmd: body.cmd });
+
+      const map = filesBySandbox.get(id);
+      const solution = map ? [...map.entries()].find(([p]) => p.includes("solution."))?.[1] ?? "" : "";
+      const shouldFail = solution.includes("INTENTIONAL_FAIL_ATTEMPT_1");
+      const wantStream = url.searchParams.get("stream") === "true";
+
+      if (wantStream) {
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+        if (shouldFail) {
+          res.write(
+            `event: exec.stdout\ndata: ${JSON.stringify({ type: "exec.stdout", data: "test_one ... FAIL\n" })}\n\n`,
+          );
+          res.write(
+            `event: exec.stderr\ndata: ${JSON.stringify({ type: "exec.stderr", data: "AssertionError: expected 20 got 24\n" })}\n\n`,
+          );
+          res.write(
+            `event: exec.exit\ndata: ${JSON.stringify({ type: "exec.exit", exit_code: 1, signal: null, timed_out: false, duration_ms: 18.4 })}\n\n`,
+          );
+        } else {
+          res.write(
+            `event: exec.stdout\ndata: ${JSON.stringify({ type: "exec.stdout", data: "test_all ... ok\nOK\n" })}\n\n`,
+          );
+          res.write(
+            `event: exec.exit\ndata: ${JSON.stringify({ type: "exec.exit", exit_code: 0, signal: null, timed_out: false, duration_ms: 14.2 })}\n\n`,
+          );
+        }
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "exec_result",
+          exit_code: shouldFail ? 1 : 0,
+          signal: null,
+          timed_out: false,
+          stdout: shouldFail ? "FAIL\n" : "OK\n",
+          stderr: shouldFail ? "AssertionError\n" : "",
+          stdout_truncated: false,
+          stderr_truncated: false,
+          duration_ms: 14.2,
+        }),
+      );
+      return;
+    }
+
+    // DELETE /v1/sandboxes/:id
+    const delMatch = /^\/v1\/sandboxes\/([^/]+)$/.exec(pathname);
+    if (method === "DELETE" && delMatch) {
+      const id = decodeURIComponent(delMatch[1]);
+      state.deletedSandboxes.push(id);
+      filesBySandbox.delete(id);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    // POST /v1/infer/chat/completions
+    if (method === "POST" && pathname === "/v1/infer/chat/completions") {
+      const body = JSON.parse(await readBody(req)) as {
+        model: string;
+        messages: Array<{ role: string; content: string }>;
+      };
+      const sys = body.messages[0]?.content ?? "";
+      const isRetry = body.messages.length > 2;
+      state.inferCalls.push({ messagesCount: body.messages.length, system: sys });
+
+      if (state.inferFailAll) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "upstream_infer_error", message: "Simulated GPU backend failure" } }));
+        return;
+      }
+
+      // Stagger latency slightly so Strategy 4 consistently wins P1 in tests.
+      const delayMs = sys.includes("Strategy 4") ? 8 : sys.includes("Strategy 1") ? 28 : 42;
+      await new Promise((r) => setTimeout(r, delayMs));
+
+      const shouldFailOnce = Boolean(
+        state.failOnceStrategyMatch && sys.includes(state.failOnceStrategyMatch) && !isRetry,
+      );
+      const code = shouldFailOnce
+        ? "# INTENTIONAL_FAIL_ATTEMPT_1\ndef fixed():\n    return 0\n"
+        : `# Patched by ${sys.split("\n")[0]}\ndef fixed():\n    return 42\n`;
+
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: `chatcmpl_${Date.now()}`,
+          object: "chat.completion",
+          model: body.model,
+          choices: [{ index: 0, message: { role: "assistant", content: `\`\`\`python\n${code}\`\`\`` } }],
+          usage: { prompt_tokens: 310, completion_tokens: 145, total_tokens: 455 },
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ code: "not_found", detail: `${method} ${pathname}` }));
+  });
+
+  return { server, state, reset };
+}
+
+describe("Unit checks: diff, server-timing, extractor, and real preset verification", () => {
+  it("computes accurate unified diff stats and hunks", () => {
+    const res = createUnifiedDiff("a = 1\nb = 2\nc = 3\n", "a = 1\nb = 20\nc = 3\nd = 4\n", "solution.py");
+    assert.equal(res.stats.additions, 2);
+    assert.equal(res.stats.deletions, 1);
+    assert.match(res.diff, /\+b = 20/);
+    assert.match(res.diff, /-b = 2/);
+    assert.match(res.diff, /\+d = 4/);
+  });
+
+  it("parses Firecracker Server-Timing headers", () => {
+    const phases = parseServerTiming(
+      "pause;dur=0.272, snapshot;dur=91.092, resume;dur=0.123, restore;dur=76.612, bind;dur=4.624, total;dur=176.048",
+    );
+    assert.equal(phases.length, 6);
+    assert.deepEqual(phases[0], { name: "pause", dur_ms: 0.27 });
+    assert.deepEqual(phases[5], { name: "total", dur_ms: 176.05 });
+  });
+
+  it("extracts code cleanly from fenced and unfenced completions", () => {
+    const fenced = "Here is the patch:\n```python\ndef solve(x):\n    return x + 1\n```\nDone.";
+    assert.equal(extractCodeFromCompletion(fenced), "def solve(x):\n    return x + 1\n");
+    assert.equal(extractCodeFromCompletion("export const x = 1;"), "export const x = 1;\n");
+  });
+
+  it("verifies all 5 built-in presets fail initially and pass with their reference solutions", () => {
+    for (const preset of PRESET_CHALLENGES) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `arena-preset-${preset.id}-`));
+      try {
+        const srcPath = path.join(tmpDir, preset.source_filename);
+        const testPath = path.join(tmpDir, preset.test_filename);
+        fs.writeFileSync(srcPath, preset.source_code, "utf8");
+        fs.writeFileSync(testPath, preset.test_code, "utf8");
+
+        // Clear NODE_TEST_CONTEXT so nested `node --test` runs as an independent test process.
+        const childEnv = { ...process.env };
+        delete childEnv.NODE_TEST_CONTEXT;
+
+        // 1. Buggy starter code MUST fail its unit test suite!
+        let buggyFailed = false;
+        try {
+          execFileSync(preset.test_command[0], preset.test_command.slice(1), {
+            cwd: tmpDir,
+            env: childEnv,
+            timeout: 2500,
+            stdio: "pipe",
+          });
+        } catch {
+          buggyFailed = true;
+        }
+        assert.equal(buggyFailed, true, `Expected buggy preset ${preset.id} to fail tests`);
+
+        // 2. Reference solution MUST pass its unit test suite cleanly!
+        const refCode = DEMO_REFERENCE_SOLUTIONS[preset.id];
+        assert.ok(refCode, `Missing reference solution for ${preset.id}`);
+        fs.writeFileSync(srcPath, refCode, "utf8");
+        execFileSync(preset.test_command[0], preset.test_command.slice(1), {
+          cwd: tmpDir,
+          env: childEnv,
+          timeout: 5000,
+          stdio: "pipe",
+        });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+});
+
+describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup", () => {
+  const mock = createMockB3IQServer();
+  let mockUrl = "";
+  let tmpDataDir = "";
+  let db: ArenaDB;
+  let engine: ForkArenaEngine;
+  let app: ReturnType<typeof createApp>;
+
+  before(async () => {
+    await new Promise<void>((resolve) => {
+      mock.server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = mock.server.address();
+    assert.ok(addr && typeof addr === "object");
+    mockUrl = `http://127.0.0.1:${addr.port}`;
+
+    tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3-fork-arena-test-"));
+    const config = loadConfig({
+      B3IQ_API_URL: mockUrl,
+      B3IQ_MODEL: "b3iq/default",
+      DATA_DIR: tmpDataDir,
+      DEMO_MODE: "0",
+    });
+    db = new ArenaDB(config.dbPath);
+    const client = new HttpB3IQClient(config);
+    engine = new ForkArenaEngine(config, db, client);
+    app = createApp({ config, db, engine });
+  });
+
+  after(async () => {
+    await engine.shutdown();
+    db.close();
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  });
+
+  it("serves /healthz, presets, strategies, and relative-path static UI assets with private no-cache", async () => {
+    const healthRes = await app.request("/healthz");
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get("cache-control"), "private, no-cache");
+    const health = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(health.ok, true);
+    assert.equal(health.app, "b3-fork-arena");
+    assert.equal(health.db, "ok");
+    assert.equal(health.demo_mode, false);
+
+    const presetsRes = await app.request("/api/presets");
+    assert.equal(presetsRes.status, 200);
+    const presetsJson = (await presetsRes.json()) as { presets: unknown[] };
+    assert.equal(presetsJson.presets.length, 5);
+
+    const htmlRes = await app.request("/");
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get("cache-control"), "private, no-cache");
+    const html = await htmlRes.text();
+    assert.match(html, /href="\.\/styles\.css"/);
+    assert.match(html, /src="\.\/app\.js"/);
+    assert.doesNotMatch(html, /href="\/styles\.css"/);
+
+    const cssRes = await app.request("/styles.css");
+    assert.equal(cssRes.status, 200);
+    const jsRes = await app.request("/app.js");
+    assert.equal(jsRes.status, 200);
+    const js = await jsRes.text();
+    assert.match(js, /fetch\("\.\/api\/races"/);
+    assert.doesNotMatch(js, /fetch\("\/api\//);
+  });
+
+  it("executes a full 5x Firecracker fork race with retry-on-failure, SSE events, SQLite persistence, and 100% sandbox cleanup", async () => {
+    mock.reset();
+    const createRes = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Parallel Token Bucket Race",
+        preset_id: "token-bucket-race",
+        language: "python",
+        source_code: "def buggy():\n    return 0\n",
+        test_code: "assert True\n",
+        fork_count: 5,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as { race: RaceRecord };
+    const raceId = created.race.id;
+
+    // Open SSE stream immediately and collect events until race.finished.
+    const sseRes = await app.request(`/api/races/${raceId}/stream`);
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+    const sseText = await sseRes.text();
+
+    assert.match(sseText, /event: snapshot/);
+    assert.match(sseText, /event: race\.finished/);
+
+    // Verify completed race from SQLite via GET /api/races/:id
+    const detailRes = await app.request(`/api/races/${raceId}`);
+    assert.equal(detailRes.status, 200);
+    const { race } = (await detailRes.json()) as { race: RaceRecord };
+
+    assert.equal(race.status, "completed");
+    assert.equal(race.fork_mode, "fork");
+    assert.ok(typeof race.boot_ms === "number" && race.boot_ms >= 0);
+    assert.ok(typeof race.fork_ms === "number" && race.fork_ms >= 0);
+    assert.equal(race.fork_timing.length, 6);
+    assert.equal(race.lanes.length, 5);
+    assert.equal(race.winner_strategy, "Algorithmic Rewrite");
+
+    // Verify base VM created with forkable: true and egress: deny
+    assert.equal(mock.state.createdSandboxes.length, 1);
+    assert.equal(mock.state.createdSandboxes[0].body.template, "code-interpreter");
+    assert.equal(mock.state.createdSandboxes[0].body.forkable, true);
+    assert.deepEqual(mock.state.createdSandboxes[0].body.egress, { mode: "deny" });
+
+    // Verify 1 fork call with count = 5
+    assert.equal(mock.state.forkRequests.length, 1);
+    assert.equal(mock.state.forkRequests[0].count, 5);
+
+    // Verify Strategy 2 failed attempt 1 and succeeded on retry attempt 2
+    const lane2 = race.lanes[1];
+    assert.equal(lane2.strategy_id, "tdd-decomposition");
+    assert.equal(lane2.attempt, 2);
+    assert.equal(lane2.status, "passed");
+
+    // Verify EVERY created sandbox (1 base + 5 forks = 6) was torn down with 0 orphans!
+    assert.equal(race.sandboxes_total, 6);
+    assert.equal(race.sandboxes_cleaned, 6);
+    assert.equal(mock.state.deletedSandboxes.length, 6);
+    assert.equal(engine.activeSandboxCount, 0);
+
+    // Verify history & leaderboard endpoint reflects persisted SQLite state
+    const listRes = await app.request("/api/races");
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { races: Array<{ id: string }>; stats: { total_races: number; strategies: unknown[] } };
+    assert.ok(listJson.races.some((r) => r.id === raceId));
+    assert.ok(listJson.stats.total_races >= 1);
+    assert.equal(listJson.stats.strategies.length, 5);
+  });
+
+  it("gracefully falls back to parallel_create when /fork returns 501 and still cleans up all VMs", async () => {
+    mock.reset();
+    mock.state.forkStatusOverride = 501;
+    mock.state.failOnceStrategyMatch = null;
+
+    const res = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Fallback Fork Test",
+        language: "javascript",
+        source_code: "export const a = 1;\n",
+        test_code: "import assert from 'node:assert/strict'; assert.equal(1, 1);\n",
+        fork_count: 3,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const { race: created } = (await res.json()) as { race: RaceRecord };
+    const finished = await engine.waitForRace(created.id);
+    assert.ok(finished);
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.fork_mode, "parallel_create");
+    assert.ok(finished.fork_fallback_reason);
+    // 1 base + 3 parallel VMs = 4 created and 4 cleaned up
+    assert.equal(finished.sandboxes_total, 4);
+    assert.equal(finished.sandboxes_cleaned, 4);
+    assert.equal(mock.state.deletedSandboxes.length, 4);
+    assert.equal(engine.activeSandboxCount, 0);
+  });
+
+  it("reports honest failure and guarantees sandbox teardown when upstream inference fails", async () => {
+    mock.reset();
+    mock.state.inferFailAll = true;
+
+    const res = await app.request("/api/races", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Upstream Inference Failure Test",
+        language: "python",
+        source_code: "x = 1\n",
+        test_code: "assert True\n",
+        fork_count: 2,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const { race: created } = (await res.json()) as { race: RaceRecord };
+    const finished = await engine.waitForRace(created.id);
+    assert.ok(finished);
+    assert.equal(finished.status, "failed");
+    assert.equal(finished.winner_lane_id, null);
+    assert.ok(finished.lanes.every((l) => l.status === "failed" && l.error_message?.includes("upstream_infer_error")));
+    // 1 base + 2 forks = 3 deleted even though all lanes errored
+    assert.equal(finished.sandboxes_total, 3);
+    assert.equal(finished.sandboxes_cleaned, 3);
+    assert.equal(mock.state.deletedSandboxes.length, 3);
+    assert.equal(engine.activeSandboxCount, 0);
+
+    // Delete completed/failed race via DELETE /api/races/:id
+    const delRes = await app.request(`/api/races/${created.id}`, { method: "DELETE" });
+    assert.equal(delRes.status, 200);
+    const missingRes = await app.request(`/api/races/${created.id}`);
+    assert.equal(missingRes.status, 404);
+  });
+
+  it("passes every eval case in evals/cases.jsonl against POST /api/eval", async () => {
+    const casesPath = path.resolve(process.cwd(), "evals/cases.jsonl");
+    const lines = fs
+      .readFileSync(casesPath, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    assert.ok(lines.length >= 5);
+
+    for (const line of lines) {
+      const c = JSON.parse(line) as { id: string; input: Record<string, unknown>; expected: { contains: string } };
+      const res = await app.request("/api/eval", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(c.input),
+      });
+      assert.equal(res.status, 200, `Eval case ${c.id} returned HTTP ${res.status}`);
+      const payload = (await res.json()) as { ok: boolean; summary: string };
+      assert.equal(payload.ok, true, `Eval case ${c.id} expected ok=true`);
+      assert.ok(
+        payload.summary.includes(c.expected.contains),
+        `Eval case ${c.id} summary "${payload.summary}" did not contain "${c.expected.contains}"`,
+      );
+    }
+  });
+});

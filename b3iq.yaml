@@ -1,0 +1,74 @@
+version: 1
+name: b3-fork-arena
+description: 5x parallel speculative code solver racing forked Firecracker microVMs on B3IQ with zero external keys.
+
+infer:
+  models:
+    - id: b3iq/default
+      kind: chat
+
+sandboxes:
+  - name: racer
+    template: code-interpreter
+    vcpu: 1
+    memory_mib: 512
+
+volumes:
+  arena:
+    size_gib: 1
+    description: SQLite race history, fork timings, and winning patches
+
+services:
+  - name: arena
+    description: Fork Arena pit-wall UI, SSE telemetry stream, and parallel Firecracker fork solver.
+    build:
+      template: base
+      lockfiles: [package.json, package-lock.json]
+      install: npm ci --omit=dev --no-audit --no-fund
+      egress:
+        mode: allowlist
+        allow: [registry.npmjs.org]
+    command: [node, src/server.ts]
+    mounts:
+      - volume: arena
+        path: /data
+    env:
+      DATA_DIR: /data
+      B3IQ_MODEL: b3iq/default
+      PORT: "8000"
+    ports:
+      - port: 8000
+        access: public
+    readiness:
+      http:
+        port: 8000
+        path: /healthz
+      timeout_s: 120
+    vcpu: 2
+    memory_mib: 2048
+    uses:
+      - model/b3iq/default
+      - sandbox/racer
+    grant:
+      spend_cap_usd: 25
+    egress:
+      mode: deny
+    restart: on-failure
+    drain_s: 30
+
+evals:
+  - name: arena-smoke
+    description: Verifies presets, strategy definitions, diff generation, and race API contract.
+    service: arena
+    cases: evals/cases.jsonl
+    call:
+      port: 8000
+      method: POST
+      path: /api/eval
+    scorers:
+      - name: eval-ok
+        field: $.ok
+        equals: true
+      - name: expected-summary
+        field: $.summary
+        contains: $.expected.contains

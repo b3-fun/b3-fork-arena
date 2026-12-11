@@ -1,0 +1,20 @@
+{
+  "name": "b3-fork-arena",
+  "version": "1.0.0",
+  "description": "5x parallel speculative code solver racing forked Firecracker microVMs on B3IQ with zero external keys.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --watch src/server.ts",
+    "demo": "DEMO_MODE=1 node src/server.ts",
+    "test": "node --test test/arena.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "hono": "^4.7.6"
+  }
+}

@@ -1,0 +1,5 @@
+{"id":"preset-catalog","input":{"action":"validate_presets"},"expected":{"contains":"5 presets verified"}}
+{"id":"strategy-roster","input":{"action":"validate_strategies","fork_count":5},"expected":{"contains":"5 distinct strategies"}}
+{"id":"diff-engine","input":{"action":"diff_check","before":"def add(a, b):\n    return a - b\n","after":"def add(a, b):\n    return a + b\n"},"expected":{"contains":"+    return a + b"}}
+{"id":"server-timing-parser","input":{"action":"parse_server_timing","header":"pause;dur=0.27, snapshot;dur=14.1, resume;dur=0.14, restore;dur=19.8, bind;dur=3.7, total;dur=38.01"},"expected":{"contains":"total=38.01ms"}}
+{"id":"code-extractor","input":{"action":"extract_code","completion":"Here is the fix:\n```python\ndef solve(x):\n    return x * 2\n```\n"},"expected":{"contains":"return x * 2"}}

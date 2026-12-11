@@ -1,0 +1,777 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import { B3IQError } from "./b3iq.ts";
+import type { B3IQClient, SandboxInfo } from "./b3iq.ts";
+import type { AppConfig } from "./config.ts";
+import type { ArenaDB } from "./db.ts";
+import { createUnifiedDiff } from "./diff.ts";
+import { runtimeSpecForLanguage } from "./presets.ts";
+import {
+  buildInitialMessages,
+  buildRetryMessages,
+  extractCodeFromCompletion,
+  selectStrategies,
+} from "./strategies.ts";
+import type {
+  CreateRaceInput,
+  ForkMode,
+  LaneLogEntry,
+  LaneRecord,
+  RaceEvent,
+  RaceRecord,
+  ServerTimingPhase,
+} from "./types.ts";
+
+const WORKSPACE_DIR = "/workspace/arena";
+const MAX_ATTEMPTS = 2;
+
+function roundMs(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof B3IQError) return `${err.code} (HTTP ${err.status}): ${err.detail}`;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function shouldFallbackToParallelCreate(err: unknown): boolean {
+  if (!(err instanceof B3IQError)) return false;
+  if (err.status === 404 || err.status === 501) return true;
+  if (err.status === 409 && err.code.includes("fork")) return true;
+  return false;
+}
+
+export class ForkArenaEngine {
+  readonly #config: AppConfig;
+  readonly #db: ArenaDB;
+  readonly #b3iq: B3IQClient;
+  readonly #bus = new EventEmitter();
+  readonly #activeSandboxes = new Set<string>();
+  readonly #runningControllers = new Map<string, AbortController>();
+  readonly #inFlightPromises = new Map<string, Promise<RaceRecord>>();
+
+  constructor(config: AppConfig, db: ArenaDB, b3iq: B3IQClient) {
+    this.#config = config;
+    this.#db = db;
+    this.#b3iq = b3iq;
+    this.#bus.setMaxListeners(200);
+  }
+
+  get activeSandboxCount(): number {
+    return this.#activeSandboxes.size;
+  }
+
+  get runningRaceCount(): number {
+    return this.#runningControllers.size;
+  }
+
+  isRaceRunning(raceId: string): boolean {
+    return this.#runningControllers.has(raceId);
+  }
+
+  subscribe(raceId: string, listener: (event: RaceEvent) => void): () => void {
+    const channel = `race:${raceId}`;
+    this.#bus.on(channel, listener);
+    return () => {
+      this.#bus.off(channel, listener);
+    };
+  }
+
+  #emit(raceId: string, type: RaceEvent["type"], payload: Record<string, unknown>): void {
+    const event: RaceEvent = {
+      type,
+      race_id: raceId,
+      ts: new Date().toISOString(),
+      payload,
+    };
+    this.#bus.emit(`race:${raceId}`, event);
+  }
+
+  /**
+   * Creates a race record in SQLite and starts the asynchronous parallel Firecracker race.
+   * Returns immediately with the persisted race record so callers can attach an SSE stream.
+   */
+  launchRace(input: CreateRaceInput): { race: RaceRecord; completion: Promise<RaceRecord> } {
+    const raceId = `race_${crypto.randomBytes(6).toString("hex")}`;
+    const strategies = selectStrategies(input.fork_count);
+    const now = new Date().toISOString();
+
+    const lanes: LaneRecord[] = strategies.map((strategy) => ({
+      id: `lane_${raceId.slice(5)}_${strategy.lane_index + 1}`,
+      race_id: raceId,
+      lane_index: strategy.lane_index,
+      strategy_id: strategy.id,
+      strategy_label: strategy.label,
+      strategy_short: strategy.short_label,
+      temperature: strategy.temperature,
+      sandbox_id: null,
+      status: "queued",
+      attempt: 1,
+      max_attempts: MAX_ATTEMPTS,
+      infer_ms: null,
+      exec_ms: null,
+      total_ms: null,
+      exit_code: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      candidate_code: null,
+      diff_text: null,
+      diff_additions: 0,
+      diff_deletions: 0,
+      stdout: "",
+      stderr: "",
+      logs: [],
+      error_message: null,
+      is_winner: false,
+      started_at: null,
+      finished_at: null,
+    }));
+
+    const race: RaceRecord = {
+      id: raceId,
+      title: input.title,
+      preset_id: input.preset_id ?? null,
+      language: input.language,
+      source_code: input.source_code,
+      test_code: input.test_code,
+      fork_count: strategies.length,
+      model: this.#config.model,
+      status: "booting",
+      base_sandbox_id: null,
+      boot_ms: null,
+      seed_ms: null,
+      fork_ms: null,
+      fork_mode: "pending",
+      fork_timing: [],
+      fork_fallback_reason: null,
+      cleanup_ms: null,
+      sandboxes_total: 0,
+      sandboxes_cleaned: 0,
+      winner_lane_id: null,
+      winner_strategy: null,
+      winner_total_ms: null,
+      winner_exec_ms: null,
+      error_message: null,
+      demo_mode: this.#config.demoMode,
+      created_at: now,
+      finished_at: null,
+      lanes,
+    };
+
+    this.#db.createRace(race);
+
+    const controller = new AbortController();
+    this.#runningControllers.set(raceId, controller);
+
+    const completion = this.#runRace(race, strategies, controller.signal)
+      .catch((err) => {
+        const msg = errorMessage(err);
+        const finishedAt = new Date().toISOString();
+        this.#db.updateRace(raceId, {
+          status: "failed",
+          error_message: msg,
+          finished_at: finishedAt,
+        });
+        this.#emit(raceId, "race.error", { error: msg });
+        return this.#db.getRace(raceId) ?? race;
+      })
+      .finally(() => {
+        this.#runningControllers.delete(raceId);
+        this.#inFlightPromises.delete(raceId);
+      });
+
+    this.#inFlightPromises.set(raceId, completion);
+    return { race, completion };
+  }
+
+  async waitForRace(raceId: string): Promise<RaceRecord | null> {
+    const inFlight = this.#inFlightPromises.get(raceId);
+    if (inFlight) return await inFlight;
+    return this.#db.getRace(raceId);
+  }
+
+  async shutdown(): Promise<void> {
+    for (const controller of this.#runningControllers.values()) {
+      controller.abort(new Error("Service shutting down (SIGTERM)"));
+    }
+
+    // Give running races a brief window to execute their finally cleanup blocks.
+    if (this.#inFlightPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.#inFlightPromises.values()]),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    }
+
+    // Best-effort sweep for any remaining sandbox IDs registered by this process.
+    const lingering = [...this.#activeSandboxes];
+    if (lingering.length > 0) {
+      await Promise.allSettled(
+        lingering.map(async (id) => {
+          try {
+            await this.#b3iq.deleteSandbox(id);
+          } finally {
+            this.#activeSandboxes.delete(id);
+          }
+        }),
+      );
+    }
+  }
+
+  async #runRace(
+    race: RaceRecord,
+    strategies: ReturnType<typeof selectStrategies>,
+    signal: AbortSignal,
+  ): Promise<RaceRecord> {
+    const runtime = runtimeSpecForLanguage(race.language);
+    const sourcePath = `${WORKSPACE_DIR}/${runtime.sourceFilename}`;
+    const testPath = `${WORKSPACE_DIR}/${runtime.testFilename}`;
+    const createdSandboxIds: string[] = [];
+
+    const metadataBase: Record<string, string> = {
+      "arena.race": race.id,
+      "b3os.item": "sandbox/racer",
+      ...(this.#config.selfSandboxId ? { head: this.#config.selfSandboxId } : {}),
+    };
+
+    this.#emit(race.id, "race.started", {
+      race_id: race.id,
+      title: race.title,
+      fork_count: race.fork_count,
+      model: race.model,
+      demo_mode: race.demo_mode,
+      active_vms: this.activeSandboxCount,
+    });
+
+    try {
+      // Phase 1: Boot 1 base forkable Firecracker sandbox and seed source + tests once.
+      let baseSandbox: SandboxInfo;
+      let bootMs: number;
+      let forkableSupported = true;
+
+      try {
+        const booted = await this.#b3iq.createSandbox(
+          {
+            template: this.#config.sandboxTemplate,
+            vcpu: this.#config.sandboxVcpu,
+            memory_mib: this.#config.sandboxMemoryMib,
+            timeout_s: this.#config.sandboxTimeoutS,
+            forkable: true,
+            egress: { mode: "deny" },
+            metadata: { ...metadataBase, role: "base" },
+          },
+          signal,
+        );
+        baseSandbox = booted.sandbox;
+        bootMs = booted.duration_ms;
+      } catch (err) {
+        // Older or mock nodes that reject `forkable: true` can still boot a standard base sandbox.
+        if (err instanceof B3IQError && (err.status === 400 || err.status === 422)) {
+          forkableSupported = false;
+          const booted = await this.#b3iq.createSandbox(
+            {
+              template: this.#config.sandboxTemplate,
+              vcpu: this.#config.sandboxVcpu,
+              memory_mib: this.#config.sandboxMemoryMib,
+              timeout_s: this.#config.sandboxTimeoutS,
+              egress: { mode: "deny" },
+              metadata: { ...metadataBase, role: "base" },
+            },
+            signal,
+          );
+          baseSandbox = booted.sandbox;
+          bootMs = booted.duration_ms;
+        } else {
+          throw err;
+        }
+      }
+
+      createdSandboxIds.push(baseSandbox.id);
+      this.#activeSandboxes.add(baseSandbox.id);
+
+      const seedStart = performance.now();
+      await Promise.all([
+        this.#b3iq.writeFile(baseSandbox.id, sourcePath, race.source_code, signal),
+        this.#b3iq.writeFile(baseSandbox.id, testPath, race.test_code, signal),
+      ]);
+      const seedMs = roundMs(performance.now() - seedStart);
+
+      this.#db.updateRace(race.id, {
+        status: "forking",
+        base_sandbox_id: baseSandbox.id,
+        boot_ms: bootMs,
+        seed_ms: seedMs,
+        sandboxes_total: createdSandboxIds.length,
+      });
+
+      this.#emit(race.id, "race.base_ready", {
+        base_sandbox_id: baseSandbox.id,
+        boot_ms: bootMs,
+        seed_ms: seedMs,
+        active_vms: this.activeSandboxCount,
+      });
+
+      // Phase 2: Execute Firecracker COW fork into N isolated racing microVMs.
+      let forkedSandboxes: SandboxInfo[] = [];
+      let forkMs: number;
+      let forkMode: ForkMode = this.#config.demoMode ? "demo" : "fork";
+      let forkTiming: ServerTimingPhase[] = [];
+      let fallbackReason: string | null = null;
+
+      if (forkableSupported) {
+        try {
+          const forked = await this.#b3iq.forkSandbox(
+            baseSandbox.id,
+            race.fork_count,
+            { ...metadataBase, role: "fork" },
+            signal,
+          );
+          forkedSandboxes = forked.sandboxes;
+          forkMs = forked.duration_ms;
+          forkTiming = forked.server_timing;
+        } catch (err) {
+          if (!shouldFallbackToParallelCreate(err)) {
+            throw err;
+          }
+          fallbackReason = errorMessage(err);
+          const fallback = await this.#parallelCreateFallback(
+            race.fork_count,
+            sourcePath,
+            race.source_code,
+            testPath,
+            race.test_code,
+            metadataBase,
+            createdSandboxIds,
+            signal,
+          );
+          forkedSandboxes = fallback.sandboxes;
+          forkMs = fallback.duration_ms;
+          forkMode = "parallel_create";
+        }
+      } else {
+        fallbackReason = "Node rejected forkable=true on base sandbox creation";
+        const fallback = await this.#parallelCreateFallback(
+          race.fork_count,
+          sourcePath,
+          race.source_code,
+          testPath,
+          race.test_code,
+          metadataBase,
+          createdSandboxIds,
+          signal,
+        );
+        forkedSandboxes = fallback.sandboxes;
+        forkMs = fallback.duration_ms;
+        forkMode = "parallel_create";
+      }
+
+      for (const sbx of forkedSandboxes) {
+        if (!createdSandboxIds.includes(sbx.id)) {
+          createdSandboxIds.push(sbx.id);
+        }
+        this.#activeSandboxes.add(sbx.id);
+      }
+
+      const forkFinishedAt = performance.now();
+      const forkTimestamp = new Date().toISOString();
+
+      this.#db.updateRace(race.id, {
+        status: "racing",
+        fork_ms: forkMs,
+        fork_mode: forkMode,
+        fork_timing: forkTiming,
+        fork_fallback_reason: fallbackReason,
+        sandboxes_total: createdSandboxIds.length,
+      });
+
+      const laneAssignments: Array<{ lane_id: string; lane_index: number; sandbox_id: string }> = [];
+      for (let i = 0; i < race.lanes.length; i += 1) {
+        const lane = race.lanes[i];
+        const forkSbx = forkedSandboxes[i];
+        lane.sandbox_id = forkSbx.id;
+        lane.status = "forked";
+        lane.started_at = forkTimestamp;
+        lane.logs.push({
+          ts: forkTimestamp,
+          stream: "system",
+          text:
+            forkMode === "parallel_create"
+              ? `Provisioned ${forkSbx.id} via parallel fallback in ${forkMs}ms`
+              : `Forked ${forkSbx.id} from ${baseSandbox.id} via COW in ${forkMs}ms`,
+        });
+        this.#db.updateLane(lane.id, {
+          sandbox_id: lane.sandbox_id,
+          status: lane.status,
+          started_at: lane.started_at,
+          logs: lane.logs,
+        });
+        laneAssignments.push({
+          lane_id: lane.id,
+          lane_index: lane.lane_index,
+          sandbox_id: forkSbx.id,
+        });
+      }
+
+      this.#emit(race.id, "race.forked", {
+        fork_ms: forkMs,
+        fork_mode: forkMode,
+        fork_timing: forkTiming,
+        fork_fallback_reason: fallbackReason,
+        lanes: laneAssignments,
+        active_vms: this.activeSandboxCount,
+      });
+
+      // Phase 3: Race all forked microVMs concurrently with distinct solving strategies.
+      let winnerClaimed = false;
+      let winnerInfo: {
+        laneId: string;
+        strategyLabel: string;
+        totalMs: number;
+        execMs: number | null;
+      } | null = null;
+
+      await Promise.all(
+        race.lanes.map((lane, idx) =>
+          this.#runLane({
+            race,
+            lane,
+            strategy: strategies[idx],
+            sandboxId: forkedSandboxes[idx].id,
+            sourcePath,
+            runtime,
+            raceForkEnd: forkFinishedAt,
+            signal,
+            claimWin: (totalMs, execMs) => {
+              if (winnerClaimed) return false;
+              winnerClaimed = true;
+              winnerInfo = {
+                laneId: lane.id,
+                strategyLabel: lane.strategy_label,
+                totalMs,
+                execMs,
+              };
+              this.#db.updateRace(race.id, {
+                winner_lane_id: lane.id,
+                winner_strategy: lane.strategy_label,
+                winner_total_ms: totalMs,
+                winner_exec_ms: execMs,
+              });
+              return true;
+            },
+          }),
+        ),
+      );
+
+      const finalStatus = winnerInfo ? "completed" : "failed";
+      const finishedAt = new Date().toISOString();
+      this.#db.updateRace(race.id, {
+        status: finalStatus,
+        error_message: winnerInfo ? null : "All lanes failed to pass the test suite within 2 attempts",
+        finished_at: finishedAt,
+      });
+    } catch (err) {
+      const msg = errorMessage(err);
+      const finishedAt = new Date().toISOString();
+      this.#db.updateRace(race.id, {
+        status: "failed",
+        error_message: msg,
+        finished_at: finishedAt,
+      });
+
+      // Mark unfinished lanes as failed so no lane appears stuck.
+      for (const lane of race.lanes) {
+        if (lane.status !== "passed" && lane.status !== "failed") {
+          lane.status = "failed";
+          lane.error_message = msg;
+          lane.finished_at = finishedAt;
+          this.#db.updateLane(lane.id, {
+            status: "failed",
+            error_message: msg,
+            finished_at: finishedAt,
+          });
+        }
+      }
+
+      this.#emit(race.id, "race.error", { error: msg });
+    } finally {
+      // Phase 4: Guaranteed teardown of every base and forked sandbox (zero orphan microVMs).
+      const cleanupStart = performance.now();
+      let cleanedCount = 0;
+
+      if (createdSandboxIds.length > 0) {
+        await Promise.allSettled(
+          createdSandboxIds.map(async (sbxId) => {
+            try {
+              await this.#b3iq.deleteSandbox(sbxId);
+              cleanedCount += 1;
+            } finally {
+              this.#activeSandboxes.delete(sbxId);
+            }
+          }),
+        );
+      }
+
+      const cleanupMs = roundMs(performance.now() - cleanupStart);
+      this.#db.updateRace(race.id, {
+        cleanup_ms: cleanupMs,
+        sandboxes_total: createdSandboxIds.length,
+        sandboxes_cleaned: cleanedCount,
+      });
+
+      const finalRace = this.#db.getRace(race.id);
+      if (finalRace) {
+        this.#emit(race.id, "race.finished", {
+          race: finalRace,
+          active_vms: this.activeSandboxCount,
+        });
+      }
+    }
+
+    return this.#db.getRace(race.id) ?? race;
+  }
+
+  async #parallelCreateFallback(
+    forkCount: number,
+    sourcePath: string,
+    sourceCode: string,
+    testPath: string,
+    testCode: string,
+    metadataBase: Record<string, string>,
+    createdSandboxIds: string[],
+    signal: AbortSignal,
+  ): Promise<{ sandboxes: SandboxInfo[]; duration_ms: number }> {
+    const start = performance.now();
+    const sandboxes = await Promise.all(
+      Array.from({ length: forkCount }, async (_, idx) => {
+        const created = await this.#b3iq.createSandbox(
+          {
+            template: this.#config.sandboxTemplate,
+            vcpu: this.#config.sandboxVcpu,
+            memory_mib: this.#config.sandboxMemoryMib,
+            timeout_s: this.#config.sandboxTimeoutS,
+            egress: { mode: "deny" },
+            metadata: { ...metadataBase, role: `parallel_${idx + 1}` },
+          },
+          signal,
+        );
+        createdSandboxIds.push(created.sandbox.id);
+        this.#activeSandboxes.add(created.sandbox.id);
+        await Promise.all([
+          this.#b3iq.writeFile(created.sandbox.id, sourcePath, sourceCode, signal),
+          this.#b3iq.writeFile(created.sandbox.id, testPath, testCode, signal),
+        ]);
+        return created.sandbox;
+      }),
+    );
+    return {
+      sandboxes,
+      duration_ms: roundMs(performance.now() - start),
+    };
+  }
+
+  async #runLane(ctx: {
+    race: RaceRecord;
+    lane: LaneRecord;
+    strategy: ReturnType<typeof selectStrategies>[number];
+    sandboxId: string;
+    sourcePath: string;
+    runtime: ReturnType<typeof runtimeSpecForLanguage>;
+    raceForkEnd: number;
+    signal: AbortSignal;
+    claimWin: (totalMs: number, execMs: number | null) => boolean;
+  }): Promise<void> {
+    const { race, lane, strategy, sandboxId, sourcePath, runtime, raceForkEnd, signal, claimWin } = ctx;
+
+    const appendLog = (stream: LaneLogEntry["stream"], text: string) => {
+      if (!text) return;
+      const entry: LaneLogEntry = { ts: new Date().toISOString(), stream, text };
+      lane.logs.push(entry);
+      this.#emit(race.id, "lane.log", {
+        lane_id: lane.id,
+        lane_index: lane.lane_index,
+        entry,
+      });
+    };
+
+    const updateStatus = (status: LaneRecord["status"], extra: Partial<LaneRecord> = {}) => {
+      lane.status = status;
+      Object.assign(lane, extra);
+      this.#db.updateLane(lane.id, {
+        status,
+        attempt: lane.attempt,
+        infer_ms: lane.infer_ms,
+        exec_ms: lane.exec_ms,
+        total_ms: lane.total_ms,
+        exit_code: lane.exit_code,
+        prompt_tokens: lane.prompt_tokens,
+        completion_tokens: lane.completion_tokens,
+        candidate_code: lane.candidate_code,
+        diff_text: lane.diff_text,
+        diff_additions: lane.diff_additions,
+        diff_deletions: lane.diff_deletions,
+        stdout: lane.stdout,
+        stderr: lane.stderr,
+        logs: lane.logs,
+        error_message: lane.error_message,
+        is_winner: lane.is_winner,
+        finished_at: lane.finished_at,
+      });
+      this.#emit(race.id, "lane.status", {
+        lane_id: lane.id,
+        lane_index: lane.lane_index,
+        status,
+        attempt: lane.attempt,
+        infer_ms: lane.infer_ms,
+        exec_ms: lane.exec_ms,
+        total_ms: lane.total_ms,
+        exit_code: lane.exit_code,
+        diff_additions: lane.diff_additions,
+        diff_deletions: lane.diff_deletions,
+        is_winner: lane.is_winner,
+        error_message: lane.error_message,
+      });
+    };
+
+    const initialMessages = buildInitialMessages({
+      strategy,
+      language: race.language,
+      title: race.title,
+      sourceFilename: runtime.sourceFilename,
+      testFilename: runtime.testFilename,
+      sourceCode: race.source_code,
+      testCode: race.test_code,
+    });
+
+    let messages = initialMessages;
+    let totalInferMs = 0;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let lastExecMs: number | null = null;
+    let lastExitCode: number | null = null;
+
+    try {
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        signal.throwIfAborted();
+        lane.attempt = attempt;
+        updateStatus(attempt === 1 ? "thinking" : "retrying");
+        appendLog(
+          "system",
+          `Attempt ${attempt}/${MAX_ATTEMPTS}: requesting patch from ${race.model} (T=${strategy.temperature})...`,
+        );
+
+        const completion = await this.#b3iq.chatCompletion({
+          model: race.model,
+          messages,
+          temperature: strategy.temperature,
+          max_tokens: 3072,
+          signal,
+        });
+
+        totalInferMs = roundMs(totalInferMs + completion.duration_ms);
+        if (completion.prompt_tokens !== null) promptTokens += completion.prompt_tokens;
+        if (completion.completion_tokens !== null) completionTokens += completion.completion_tokens;
+
+        const candidateCode = extractCodeFromCompletion(completion.content);
+        const diffRes = createUnifiedDiff(race.source_code, candidateCode, runtime.sourceFilename);
+
+        lane.infer_ms = totalInferMs;
+        lane.prompt_tokens = promptTokens > 0 ? promptTokens : null;
+        lane.completion_tokens = completionTokens > 0 ? completionTokens : null;
+        lane.candidate_code = candidateCode;
+        lane.diff_text = diffRes.diff;
+        lane.diff_additions = diffRes.stats.additions;
+        lane.diff_deletions = diffRes.stats.deletions;
+
+        appendLog(
+          "system",
+          `Model responded in ${completion.duration_ms}ms (+${diffRes.stats.additions} / -${diffRes.stats.deletions} lines). Writing ${runtime.sourceFilename}...`,
+        );
+
+        updateStatus("testing");
+        await this.#b3iq.writeFile(sandboxId, sourcePath, candidateCode, signal);
+
+        let attemptStdout = "";
+        let attemptStderr = "";
+
+        const execRes = await this.#b3iq.execCommand(sandboxId, runtime.testCommand, {
+          cwd: WORKSPACE_DIR,
+          timeoutMs: this.#config.execTimeoutMs,
+          signal,
+          onStdout: (chunk) => {
+            attemptStdout += chunk;
+            lane.stdout += chunk;
+            appendLog("stdout", chunk);
+          },
+          onStderr: (chunk) => {
+            attemptStderr += chunk;
+            lane.stderr += chunk;
+            appendLog("stderr", chunk);
+          },
+        });
+
+        lastExecMs = execRes.duration_ms;
+        lastExitCode = execRes.exit_code;
+        lane.exec_ms = lastExecMs;
+        lane.exit_code = lastExitCode;
+
+        if (execRes.exit_code === 0 && !execRes.timed_out) {
+          const totalMs = roundMs(performance.now() - raceForkEnd);
+          const won = claimWin(totalMs, lastExecMs);
+          lane.total_ms = totalMs;
+          lane.is_winner = won;
+          lane.finished_at = new Date().toISOString();
+          appendLog(
+            "verdict",
+            won
+              ? `P1 WINNER · Passed on attempt ${attempt} in ${totalMs}ms (tests ${lastExecMs}ms)`
+              : `PASSED on attempt ${attempt} in ${totalMs}ms (tests ${lastExecMs}ms)`,
+          );
+          updateStatus("passed");
+          this.#emit(race.id, "lane.completed", { lane });
+          return;
+        }
+
+        const failSummary = execRes.timed_out
+          ? `Test execution timed out after ${this.#config.execTimeoutMs}ms`
+          : `Tests exited with code ${execRes.exit_code ?? "null"}`;
+
+        if (attempt < MAX_ATTEMPTS) {
+          appendLog("retry", `${failSummary}. Feeding failure trace back for retry 2/${MAX_ATTEMPTS}...`);
+          this.#emit(race.id, "lane.retry", {
+            lane_id: lane.id,
+            lane_index: lane.lane_index,
+            attempt: attempt + 1,
+            reason: failSummary,
+          });
+          messages = buildRetryMessages({
+            initialMessages,
+            previousCode: candidateCode,
+            language: race.language,
+            sourceFilename: runtime.sourceFilename,
+            exitCode: execRes.exit_code,
+            stdout: attemptStdout,
+            stderr: attemptStderr,
+          });
+        } else {
+          const totalMs = roundMs(performance.now() - raceForkEnd);
+          lane.total_ms = totalMs;
+          lane.error_message = failSummary;
+          lane.finished_at = new Date().toISOString();
+          appendLog("verdict", `FAILED after ${MAX_ATTEMPTS} attempts (${failSummary})`);
+          updateStatus("failed");
+          this.#emit(race.id, "lane.completed", { lane });
+        }
+      }
+    } catch (err) {
+      const msg = errorMessage(err);
+      const totalMs = roundMs(performance.now() - raceForkEnd);
+      lane.total_ms = totalMs;
+      lane.error_message = msg;
+      lane.finished_at = new Date().toISOString();
+      appendLog("verdict", `ERROR: ${msg}`);
+      updateStatus("failed");
+      this.#emit(race.id, "lane.completed", { lane });
+    }
+  }
+}
