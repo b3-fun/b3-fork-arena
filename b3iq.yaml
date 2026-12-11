@@ -1,17 +1,17 @@
 version: 1
-name: b3-fork-arena
+name: fork-arena
 description: 5x parallel speculative code solver racing forked Firecracker microVMs on B3IQ with zero external keys.
 
 infer:
   models:
-    - id: b3iq/default
+    - id: b3os/default
       kind: chat
 
 sandboxes:
   - name: racer
     template: code-interpreter
     vcpu: 1
-    memory_mib: 512
+    memory_mib: 1024
 
 volumes:
   arena:
@@ -34,7 +34,7 @@ services:
         path: /data
     env:
       DATA_DIR: /data
-      B3IQ_MODEL: b3iq/default
+      B3IQ_MODEL: b3os/default
       PORT: "8000"
     ports:
       - port: 8000
@@ -47,7 +47,7 @@ services:
     vcpu: 2
     memory_mib: 2048
     uses:
-      - model/b3iq/default
+      - model/b3os/default
       - sandbox/racer
     grant:
       spend_cap_usd: 25
