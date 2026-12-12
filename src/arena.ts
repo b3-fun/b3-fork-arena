@@ -907,9 +907,10 @@ export class ForkArenaEngine {
 
     const { snippet, suffix } = repairRegion(managed ? race.preset_id : null, race.source_code);
     if (suffix) appendLog("system", "Shared SQL parser · Comparing query implementations");
+    const originalDefects = managed && findPresetById(race.preset_id)?.bug_summary;
     const contract = managed ? [
-      findPresetById(race.preset_id)?.bug_summary,
-      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. Keep SQL UNKNOWN distinct from false. Sort nulls last in either direction and preserve equal-key order.",
+      originalDefects && "Defects in the original snippet: " + originalDefects,
+      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. SQL UNKNOWN is distinct from false. Only TRUE matches. ASC means smaller numbers first, DESC larger first. NULL always comes after all numbers, regardless of direction. On ties try the next column and otherwise preserve original order. Filter and sort a copy.",
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
         : "Keep the public Python API and signatures. Use concise standard-library code.",

@@ -431,6 +431,21 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.ok(task.length < 3200);
   });
 
+  it("retains actionable diagnostics even when verbose runner output buries them", () => {
+    const noise = "x".repeat(6000);
+    const task = buildRetryMessages({
+      initialMessages:[{role:"system", content:"No tools"}], previousCode:"export function executeQuery() {}",
+      language:"javascript", sourceFilename:"solution.mjs", exitCode:1,
+      stdout:noise + "\n✖ numeric ORDER BY with NULLS LAST\n✖ SQL three-valued NULL semantics\n" + noise,
+      stderr:noise + "\nTypeError: Assignment to constant variable.\n" + noise,
+      managed:{title:"Query", contract:"Keep the API", testFilename:"test.mjs", testCode:"test('unchanged', check);"},
+    }).at(-1)!.content;
+    assert.match(task, /comparator sign/);
+    assert.match(task, /Negating UNKNOWN/);
+    assert.match(task, /must not be const/);
+    assert.ok(task.length < 3400);
+  });
+
   it("counts executed tests separately from passing checks and rejects incomplete receipts", () => {
     const read = (body:string) => readSuiteResult("javascript", 3, body);
     assert.deepEqual(read("ℹ tests 3\nℹ pass 0\nℹ fail 3"), {

@@ -192,6 +192,23 @@ export function buildRetryMessages(params: {
     // Each managed retry is a fresh conversation. Include exactly one source
     // file, the immutable contract and the same tests that produced the trace.
     const { title, contract, testCode, testFilename } = params.managed;
+    // Give short, fixed diagnostics even when a long traceback was truncated.
+    const clues: string[] = [];
+    if (params.language === "javascript") {
+      const output = params.stdout + "\n" + params.stderr;
+      if (/Assignment to constant variable/i.test(output)) {
+        clues.push("Check reassignment after filtering. A binding that changes must not be const.");
+      }
+      if (/has already been declared/i.test(output)) {
+        clues.push("Remove duplicate declarations, including any helpers supplied by the grader.");
+      }
+      if (/(?:✖|not ok)[^\n]*SQL three-valued/i.test(output)) {
+        clues.push("Review NULL comparisons and NOT. Negating UNKNOWN must still produce UNKNOWN. Check IS NULL separately.");
+      }
+      if (/(?:✖|not ok)[^\n]*numeric ORDER BY/i.test(output)) {
+        clues.push("Check the comparator sign. Negative places the left row first. Only reverse the non-null comparison for DESC. Use the original typed values.");
+      }
+    }
     return [
       params.initialMessages[0],
       { role: "user", content: [
@@ -203,6 +220,7 @@ export function buildRetryMessages(params: {
         JSON.stringify(combinedOutput || "No output captured"),
         `Unchanged suite: ${testFilename}`,
         `\`\`\`${langFence}`, testCode.trimEnd(), "```",
+        ...clues,
         "Fix the failure and preserve passing behavior. Return the complete source in one code block. Never edit tests, call tools or include commentary.",
       ].join("\n") },
     ];
