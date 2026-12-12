@@ -43,7 +43,7 @@ const state = {
   solver: "strategy",
   harnesses: [],
   goals: [],
-  forkCount: 5,
+  forkCount: 2,
   strategies: [],
   activePresetId: null,
   currentRace: null,
@@ -318,7 +318,7 @@ function updateBrief() {
   document.getElementById("arena-heading").textContent = managed ? "Race coding agents" : "Race repair strategies";
   document.getElementById("lineup").textContent = managed
     ? agents+" · First to pass the same tests wins"
-    : "One model, different approaches. First to pass the same tests wins.";
+    : state.harnesses.length ? "Try a quick fix or switch to Harnesses for OpenCode vs Claude Code." : "One model, different approaches. First to pass the same tests wins.";
   hint.textContent = state.demoMode ? "Sample patches and outcomes. Code and goals are not run."
     : !managed ? "Source, tests and brief are public. Remove secrets."
     : editedChallenge() ? "Edited challenge. Reset or choose Strategies."
@@ -328,7 +328,7 @@ function updateBrief() {
   document.getElementById("brief-row").hidden = state.demoMode;
   document.getElementById("race-cost").textContent = state.demoMode ? "Offline"
     : managed && count === 3 ? "Uses credits · Experimental Codex may stop before tests."
-    : managed ? "Uses credits · One retry on failing checks" : "Uses credits · One retry per lane";
+    : managed ? "Uses credits · Up to 130s. A lane may time out." : "Uses credits · One retry per lane";
 }
 
 function syncLaunchControls() {
@@ -429,7 +429,7 @@ async function loadInitialData() {
     state.harnesses = strategiesJson.harnesses || [];
     state.goals = strategiesJson.repair_goals || [];
     state.demoMode = strategiesJson.demo_mode === true;
-    chooseSolver(state.harnesses.length ? "harness" : "strategy");
+    chooseSolver("strategy");
 
     renderPresetBar();
     if (state.presets.length > 0) {
@@ -492,7 +492,7 @@ function selectPreset(presetId) {
   els.presetDescription.title = summary;
 
   updateEditorMeta();
-  if (!state.currentRace && state.solver === "harness") renderIdleLanes();
+  if (!state.currentRace) renderIdleLanes();
   renderPresetBar();
   hideFormError();
 }
@@ -507,6 +507,7 @@ function updateEditorMeta() {
   const testLines = els.inputTest.value ? els.inputTest.value.split("\n").length : 0;
   els.sourceLinesLabel.textContent = `${srcLines} lines`;
   els.testLinesLabel.textContent = `${testLines} lines`;
+  if (!state.currentRace && els.laneGrid.querySelector(".start-grid")) renderLineup();
 }
 
 function setForkCount(count) {
@@ -649,8 +650,10 @@ function renderLineup() {
   const preset = state.presets.find(p => p.id === state.activePresetId);
   if (!preset) return;
   const count = state.forkCount;
-  const checks = preset.test_code.match(preset.language === "python" ? /^\s*def test_/gm : /^test\(/gm)?.length;
-  const racers = state.harnesses.slice(0, count);
+  const managed = state.solver === "harness";
+  const language = els.selectLanguage.value;
+  const checks = els.inputTest.value.match(language === "python" ? /^\s*def test_/gm : /^test\(/gm)?.length;
+  const racers = (managed ? state.harnesses : state.strategies).slice(0, count);
   const wire = `<svg class="wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
     ${racers.map((_, i) => {
       const y = (i + .5) * 100 / count;
@@ -661,12 +664,12 @@ function renderLineup() {
   els.pitRaceTitle.textContent = "One retry on failing checks";
   document.getElementById("race-preview").textContent = "Preview a strategy race";
   els.laneGrid.innerHTML = `<div class="start-grid">
-    <button type="button" data-see="source">${ICON_DIFF_12}<b>${escapeHtml(preset.source_filename)}</b><small>View source</small></button>
+    <button type="button" data-see="source">${ICON_DIFF_12}<b>${escapeHtml(els.sourceFilenameLabel.textContent)}</b><small>View source</small></button>
     ${wire}
     <div class="racers">${racers.map((agent,i) => `
-      <button type="button" data-see="${i}"><span class="lane-num">0${i+1}</span>${escapeHtml(agent.label)}</button>`).join("")}</div>
+      <button type="button" data-see="${i}"><span class="lane-num">0${i+1}</span>${escapeHtml(agent.short_label || agent.label)}</button>`).join("")}</div>
     ${wire}
-    <button type="button" data-see="tests">${ICON_CHECK_12}<b>${checks} tests</b><small>View checks</small></button>
+    <button type="button" data-see="tests">${ICON_CHECK_12}<b>${checks ? checks + (checks === 1 ? " test" : " tests") : "Checks"}</b><small>View checks</small></button>
     </div>
     <div id="grid-inspector" hidden><strong></strong><pre tabindex="0"></pre></div>`;
   const inspector = document.getElementById("grid-inspector");
@@ -681,10 +684,10 @@ function renderLineup() {
       inspector.hidden = !expand;
       if (!expand) return;
       const agent = racers[key];
-      inspector.querySelector("strong").textContent = agent?.label || (key === "source" ? preset.source_filename : preset.test_command.join(" "));
+      inspector.querySelector("strong").textContent = agent?.label || (key === "source" ? els.sourceFilenameLabel.textContent : els.testFilenameLabel.textContent);
       inspector.querySelector("pre").textContent = agent
-        ? "Managed on B3IQ · Read-only · No external network\nReturns a corrected file. The arena runs it in a separate test VM."
-        : key === "source" ? preset.source_code : preset.test_code;
+        ? agent.summary || "Managed on B3IQ · Read-only · No external network\nReturns a corrected file. The arena runs it in a separate test VM."
+        : key === "source" ? els.inputSource.value : els.inputTest.value;
     });
   }
 }
@@ -702,8 +705,8 @@ function renderIdleLanes(replay = false) {
   const count = state.forkCount;
   const strategies = state.strategies.slice(0, count);
   els.laneGrid.classList.remove("managed");
-  if (state.solver === "harness" && !replay) return renderLineup();
-  document.getElementById("race-preview").textContent = state.solver === "harness" ? "Back to starting grid" : "Replay example";
+  if (!replay && !state.demoMode) return renderLineup();
+  document.getElementById("race-preview").textContent = !state.demoMode ? "Back to starting grid" : "Replay example";
   document.getElementById("pit-heading").textContent = "How a race works";
   els.pitRaceTitle.textContent = "Example · Simulated times and results";
   const finish = [2200, 3300, 4500, 1750, 3750].slice(0, count);
@@ -2294,7 +2297,7 @@ function exportRaceJson() {
 // ---------------- Event Bindings ----------------
 function bindEvents() {
   document.getElementById("race-preview").addEventListener("click", () =>
-    renderIdleLanes(state.solver !== "harness" || Boolean(els.laneGrid.querySelector(".start-grid"))));
+    renderIdleLanes(state.demoMode || Boolean(els.laneGrid.querySelector(".start-grid"))));
   document.getElementById("btn-suite").addEventListener("click", event => {
     const source = document.getElementById("suite-source");
     source.hidden = !source.hidden;
@@ -2485,6 +2488,6 @@ function bindEvents() {
 // ---------------- Bootstrap ----------------
 installDialogFallbacks();
 bindEvents();
-setForkCount(5);
+setForkCount(2);
 void fetchHealth();
 void loadInitialData();

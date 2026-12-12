@@ -86,12 +86,12 @@
       <section class="b3-card deck-card" aria-label="Benchmark challenge">
         <div class="race-intro">
           <div>
-            <h1 id="arena-heading">Race coding agents</h1>
+            <h1 id="arena-heading">Race repair strategies</h1>
             <p id="lineup">Same bug. Same tests. First passing fix wins.</p>
           </div>
           <div id="solver-switch" class="b3-seg" role="group" aria-label="Solver type" hidden>
-            <button type="button" data-solver="harness" aria-pressed="true" class="active">Harnesses</button>
-            <button type="button" data-solver="strategy" aria-pressed="false">Strategies</button>
+            <button type="button" data-solver="strategy" aria-pressed="true" class="active">Strategies</button>
+            <button type="button" data-solver="harness" aria-pressed="false">Harnesses</button>
           </div>
         </div>
         <div class="deck-row-top">
@@ -137,16 +137,16 @@
 
             <div class="deck-launch-group">
               <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Number of lanes">
-                <button type="button" data-fork-count="2" aria-pressed="false">2</button>
+                <button type="button" data-fork-count="2" class="active" aria-pressed="true">2</button>
                 <button type="button" data-fork-count="3" aria-pressed="false">3</button>
-                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5</button>
+                <button type="button" data-fork-count="5" aria-pressed="false">5</button>
               </div>
 
               <button type="submit" id="btn-launch" disabled class="b3-btn b3-btn-brand" title="Start a race (⌘↩)">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M5 3.5 12.5 8 5 12.5V3.5Z" fill="currentColor" />
                 </svg>
-                <span class="btn-label" id="btn-launch-label">Race 5 strategies</span>
+                <span class="btn-label" id="btn-launch-label">Race 2 strategies</span>
               </button>
             </div>
           </div>
