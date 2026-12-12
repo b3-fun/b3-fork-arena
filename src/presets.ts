@@ -569,6 +569,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
   assert.deepEqual(
     neq.map((r) => r.id),
     [1, 3, 5],
+    "A missing score cannot satisfy !=. Check for null before comparing.",
   );
 
   const notEq = executeQuery(ROWS, {
@@ -578,6 +579,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
   assert.deepEqual(
     notEq.map((r) => r.id),
     [1, 3, 5],
+    "NOT preserves UNKNOWN. A missing score must stay excluded.",
   );
 
   const nulls = executeQuery(ROWS, {
@@ -610,8 +612,9 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
   assert.deepEqual(
     sorted.map((r) => r.id),
     [3, 6, 2, 5, 1, 4],
+    "Sort scores numerically from lowest to highest. Break ties by descending id and place nulls last.",
   );
-  assert.deepEqual(ROWS, snapshot);
+  assert.deepEqual(ROWS, snapshot, "Sorting must leave the original row order unchanged.");
 
   const paged = executeQuery(ROWS, {
     orderBy: [{ column: "score", direction: "DESC" }],
@@ -621,6 +624,7 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
   assert.deepEqual(
     paged.map((r) => r.id),
     [5, 2],
+    "DESC keeps nulls last. Preserve input order for ties, then apply offset and limit.",
   );
 });
 `,

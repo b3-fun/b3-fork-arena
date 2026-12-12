@@ -909,8 +909,8 @@ export class ForkArenaEngine {
     if (suffix) appendLog("system", "Shared SQL parser · Comparing query implementations");
     const originalDefects = managed && findPresetById(race.preset_id)?.bug_summary;
     const contract = managed ? [
-      originalDefects && "Defects in the original snippet: " + originalDefects,
-      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. SQL UNKNOWN is distinct from false. Only TRUE matches. ASC means smaller numbers first, DESC larger first. NULL always comes after all numbers, regardless of direction. On ties try the next column and otherwise preserve original order. Filter and sort a copy.",
+      !suffix && originalDefects && "Defects in the original snippet: " + originalDefects,
+      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. Use true, false and null (UNKNOWN), never strings, for predicate results. Only true selects a row. Comparisons including != with either operand null yield UNKNOWN. NOT UNKNOWN is UNKNOWN. IS NULL and IS NOT NULL are explicit tests. Sort a copy. For example, [42, null, 8] must sort to [8, 42, null] ASC or [42, 8, null] DESC. Honor the next key for ties and otherwise preserve input order.",
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
         : "Keep the public Python API and signatures. Use concise standard-library code.",
