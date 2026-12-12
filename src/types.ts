@@ -45,7 +45,7 @@ export interface ServerTimingPhase {
 
 export interface LaneLogEntry {
   ts: string;
-  stream: "system" | "stdout" | "stderr" | "retry" | "verdict";
+  stream: "system" | "harness" | "stdout" | "stderr" | "retry" | "verdict";
   text: string;
 }
 
@@ -87,6 +87,8 @@ export interface LaneRecord {
 }
 
 export interface RaceRecord {
+  solver?: "harness" | "strategy";
+  brief?: string;
   id: string;
   title: string;
   preset_id: string | null;
@@ -159,6 +161,8 @@ export interface ArenaStats {
 }
 
 export interface CreateRaceInput {
+  solver?: "harness" | "strategy";
+  brief?: string;
   title: string;
   preset_id?: string | null;
   language: SupportedLanguage;

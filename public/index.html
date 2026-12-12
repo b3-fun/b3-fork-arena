@@ -48,7 +48,7 @@
             id="btn-history-jump" aria-label="History"
             class="b3-btn b3-btn-raised"
             data-size="sm"
-            title="Jump to strategy leaderboard and race history (H)"
+            title="Jump to leaderboard and race history (H)"
           >
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="5.75" />
@@ -84,6 +84,16 @@
     <main class="workspace">
       <!-- Streamlined Benchmark Challenge Card -->
       <section class="b3-card deck-card" aria-label="Benchmark challenge">
+        <div class="race-intro">
+          <div>
+            <h1 id="arena-heading">Race coding agents</h1>
+            <p id="lineup">Same bug. Same tests. First passing fix wins.</p>
+          </div>
+          <div id="solver-switch" class="b3-seg" role="group" aria-label="Solver type" hidden>
+            <button type="button" data-solver="harness" aria-pressed="true" class="active">Harnesses</button>
+            <button type="button" data-solver="strategy" aria-pressed="false">Strategies</button>
+          </div>
+        </div>
         <div class="deck-row-top">
           <div id="preset-bar" class="preset-bar" role="tablist" aria-label="Benchmark presets"></div>
 
@@ -117,17 +127,22 @@
         </div>
 
         <form id="race-form" class="race-form" novalidate>
+          <p id="preset-description" class="preset-description"></p>
           <div class="deck-action-bar">
-            <p id="preset-description" class="preset-description"></p>
+            <label id="brief-row">
+              <span class="sr-only">Repair brief</span>
+              <b3-input id="repair-brief" type="text" maxlength="360" autocomplete="off"
+                placeholder="Add a goal, e.g. handle clock skew with a minimal fix"></b3-input>
+            </label>
 
             <div class="deck-launch-group">
-              <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Number of strategies">
+              <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Number of lanes">
                 <button type="button" data-fork-count="2" aria-pressed="false">2</button>
                 <button type="button" data-fork-count="3" aria-pressed="false">3</button>
-                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5 lanes</button>
+                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5</button>
               </div>
 
-              <button type="submit" id="btn-launch" class="b3-btn b3-btn-brand" title="Launch speculative fork race (⌘↩)">
+              <button type="submit" id="btn-launch" disabled class="b3-btn b3-btn-brand" title="Start a race (⌘↩)">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M5 3.5 12.5 8 5 12.5V3.5Z" fill="currentColor" />
                 </svg>
@@ -136,6 +151,10 @@
             </div>
           </div>
 
+          <div class="race-terms">
+            <span id="brief-hint" aria-live="polite"></span>
+            <span id="race-cost"></span>
+          </div>
           <div id="form-error" class="inline-alert" role="alert" hidden></div>
 
           <!-- Collapsible Custom Challenge & Code Editor Drawer -->
@@ -225,7 +244,7 @@
       <section id="pit-wall" class="b3-card pit-panel" data-kind="box" aria-labelledby="pit-heading">
         <div class="b3-panel-head">
           <div class="panel-head-title">
-            <h2 id="pit-heading" class="b3-heading">Strategy comparison</h2>
+            <h2 id="pit-heading" class="b3-heading">Race progress</h2>
             <span id="pit-race-title" class="panel-head-sub"></span>
           </div>
 
@@ -283,15 +302,17 @@
         <div class="b3-card-body pit-body">
           <div id="race-fallback-banner" class="inline-info" role="status" hidden></div>
           <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
+          <button id="switch-strategies" class="b3-btn b3-btn-raised" type="button" hidden>Switch to strategies</button>
           <div id="suite-evidence" hidden>
             <div class="suite-summary">
               <span id="suite-outcome"></span>
               <button type="button" class="b3-btn b3-btn-raised" data-size="sm" id="btn-suite"
                 aria-controls="suite-source" aria-expanded="false">View shared tests</button>
             </div>
+            <p id="suite-brief" hidden></p>
             <pre id="suite-source" class="mono" tabindex="0" hidden></pre>
           </div>
-          <div id="lane-grid" class="lane-grid" aria-label="Strategy runtimes"></div>
+          <div id="lane-grid" class="lane-grid" aria-label="Lane runtimes"></div>
         </div>
       </section>
 
@@ -332,7 +353,7 @@
       <section id="history-section" class="history-layout" aria-labelledby="history-heading">
         <div class="b3-card leaderboard-panel" data-kind="box">
           <div class="b3-panel-head">
-            <h2 id="leaderboard-heading" class="b3-heading">Strategy leaderboard</h2>
+            <h2 id="leaderboard-heading" class="b3-heading">Leaderboard</h2>
             <button type="button" id="btn-history-timing" class="b3-btn b3-btn-raised" data-size="sm" hidden>
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="5.75" />
@@ -344,7 +365,7 @@
           <div class="b3-card-body leaderboard-body">
             <p class="b3-label" id="history-provenance"></p>
             <div id="stats-strip" class="stats-strip tabular-nums"></div>
-            <div id="strategy-chart" class="strategy-chart" aria-label="Strategy win rate chart"></div>
+            <div id="strategy-chart" class="strategy-chart" aria-label="Win rates"></div>
           </div>
         </div>
 

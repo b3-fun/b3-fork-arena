@@ -1,11 +1,12 @@
 version: 1
 name: fork-arena
-description: 5x parallel speculative code solver racing forked Firecracker microVMs on B3IQ with zero external keys.
+description: Race B3IQ coding harnesses or repair strategies against shared tests on Firecracker.
 
 infer:
   models:
     - id: b3os/default
       kind: chat
+      needs: [tools]
 
 sandboxes:
   - name: racer
@@ -51,6 +52,7 @@ services:
       - sandbox/racer
     grant:
       spend_cap_usd: 25
+      scopes: [agents:read, agents:write, agents:run]
     egress:
       mode: deny
     restart: on-failure

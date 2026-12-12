@@ -1,0 +1,201 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { ChatCompletionResult } from "./b3iq.ts";
+import type { AppConfig } from "./config.ts";
+import type { SolverStrategy } from "./types.ts";
+
+export const RACERS = [
+  { kind: "opencode", label: "OpenCode" },
+  { kind: "codex", label: "Codex" },
+  { kind: "claude-code", label: "Claude Code" },
+] as const;
+
+// Untrusted briefs never reach a managed instance. Translate them to a small
+// vocabulary of repair constraints, also shown to the user before launch.
+export const GOALS = [
+  ["minimal|small|surgical|fewest|tiny|least|narrow", "Minimize changed lines"],
+  ["api|public|signature|interface|compatib|exports", "Preserve the public API"],
+  ["fast|speed|performance|efficient|optim|latency|complexity|scal|large", "Remove performance bottlenecks"],
+  ["memory|allocat|space|overhead", "Limit memory allocations"],
+  ["readab|clean|refactor|simpl|maintain", "Favor readable helpers"],
+  ["comment|explain|document", "Explain invariants with short code comments"],
+  ["validat|invalid|malformed|errors?|reject|exception", "Validate bad inputs explicitly"],
+  ["concurr|thread|lock|atomic|parallel|race|burst", "Enforce atomic updates and concurrency limits"],
+  ["skew|clock|rewind|monotonic|backward", "Guard against clock rewind"],
+  ["capacity|clamp|refill|oversub|tokens?", "Clamp refills and enforce capacity"],
+  ["rollover|leap|calendar|dates?|years?", "Check leap days and year rollover"],
+  ["sunday|week|cron|step|range", "Respect step ranges and Sunday aliases"],
+  ["exact|strict|next match", "Respect strict comparison boundaries"],
+  ["edge|boundar|corner|empty|touch|zero", "Handle empty input and touching boundaries"],
+  ["binary|bisect|log n|dynamic programming|overlap|optimal", "Use binary search and dynamic programming for intervals"],
+  ["null|three.valued|unknown truth", "Preserve SQL three-valued logic"],
+  ["sort|order by|offset|pag(in|e)|limit", "Apply correct ordering and limits"],
+  ["precedence|binding|parenthes|pars", "Respect operator precedence and parentheses"],
+  ["mutat|immutable|side effect", "Avoid mutating inputs"],
+  ["retries|retry|transient|flaky", "Retry transient failures within the allowed budget"],
+  ["cycle|cyclic|dependenc|deadlock|topolog|dag", "Detect cycles and preserve dependency order"],
+  ["determin|stable|ties", "Make tie breaking deterministic"],
+  ["fix|repair|pass|debug|solve|correct", "Fix the failing checks"],
+] as const;
+
+export function repairGoals(brief: string): string {
+  return GOALS.filter(([pattern]) => new RegExp(pattern, "i").test(brief)).slice(0, 4).map(([, goal]) => goal).join(". ");
+}
+
+const instructions = "You solve coding puzzles in read-only mode. No tools, no file writes and no network. Reason directly from the given source and tests. Return the complete corrected source inside one fenced code block, no commentary. Never change tests or bypass the test runner.";
+
+export function harnessStrategies(count: number): SolverStrategy[] {
+  return RACERS.slice(0, count).map(({kind, label}, lane_index) => ({
+    id: "harness:"+kind, lane_index, label, short_label: label, temperature: 0,
+    summary: "B3IQ managed coding harness", system_prompt: instructions,
+  }));
+}
+
+type Log = (message: string) => void;
+type Obj = Record<string, unknown>;
+const object = (v: unknown): Obj => (typeof v === "object" && v !== null ? v as Obj : {});
+const text = (value: unknown): string => {
+  const obj = object(value);
+  const raw = typeof value === "string" ? value : obj.text ?? obj.content ?? obj.message;
+  return typeof raw === "string" ? raw : "";
+};
+const notices: Record<string, string> = {
+  "session.waking": "Waking instance",
+  "session.delivered": "Task delivered",
+  "job.queued": "Turn queued",
+  "harness.session.started": "Session started",
+  "harness.turn.started": "Reading challenge",
+  "harness.tool.requested": "Tool requested",
+  "harness.tool.completed": "Tool finished",
+  "harness.model.completed": "Model call completed",
+  "harness.turn.completed": "Turn completed",
+};
+
+async function readTurn(response: Response, log: Log): Promise<string> {
+  if (!response.body) throw new Error("Empty harness response");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0, buffer = "", chunks = "", result = "", terminal = false, noticesSent = 0;
+  function frame(raw: string) {
+    const lines = raw.split(/\r?\n/);
+    const data = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
+    if (!data || data === "[DONE]") return;
+    const envelope = object(JSON.parse(data));
+    const outer = String(envelope.type ?? lines.find(l => l.startsWith("event:"))?.slice(6).trim());
+    let event = envelope;
+    if (outer === "session.output") {
+      try { event = object(typeof envelope.data === "string" ? JSON.parse(envelope.data) : envelope.data); }
+      catch { return; }
+    }
+    const type = String(event.type ?? outer);
+    const value = object(event.data ?? event);
+    if (Object.hasOwn(notices, type) && noticesSent++ < 24) log(notices[type]);
+    if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
+      throw new Error("Harness turn failed or stopped. Try another race or switch to strategies.");
+    }
+    if (type === "harness.message") chunks += text(value);
+    if (type === "harness.turn.completed") result = text(value.result) || text(value) || result;
+    if (type === "job.succeeded") {
+      result = text(object(event.session).result ?? event.result) || result;
+      terminal = true;
+    }
+  }
+  try {
+    while (!terminal) {
+      const next = await reader.read();
+      if (next.done) break;
+      bytes += next.value.byteLength;
+      if (bytes > 1_048_576) throw new Error("Harness stream exceeded 1 MiB");
+      buffer += decoder.decode(next.value, {stream:true});
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop()!;
+      for (const event of events) frame(event);
+    }
+    if (!terminal && buffer.trim()) frame(buffer + decoder.decode());
+    if (!terminal) throw new Error("Harness stream ended without a completion receipt");
+    return result || chunks;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+// Fixed, per-template agents and one reusable instance each. Per-race
+// conversations stay separate. Never update or delete a pre-existing agent.
+export async function runHarness(
+  config: AppConfig, lane: number, race: string, task: string, log: Log, parent: AbortSignal,
+): Promise<ChatCompletionResult> {
+  const {kind} = RACERS[lane];
+  const start = performance.now();
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(130_000)]);
+  const definition = {
+    api: { scopes: ["infer:run"] },
+    harness: {
+      kind, mode: "api", permissions: "plan", instructions,
+      auth: { default: "default", profiles: { default: { type:"node", model:config.model } } },
+      mcp: { b3os: null },
+      ...(kind !== "opencode" ? {skills: { b3os: null }} : {}),
+    },
+    egress: { mode:"deny" },
+    sleep: { ram_after_s:30, snapshot_after_s:600, snapshot_keep_s:604800 },
+    turns: { queue_max:1, timeout_s:120 },
+  };
+  const revision = createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0,10);
+  const name = `fork-arena-${kind}-${revision}`;
+  const path = "/v1/agents/"+name;
+  const request = async (action: string, endpoint: string, data?: object) => {
+    const headers: Record<string,string> = {accept: endpoint.endsWith("/messages") || endpoint.endsWith("/events") ? "text/event-stream" : "application/json"};
+    if (config.b3iqApiKey) headers.authorization = "Bearer "+config.b3iqApiKey;
+    if (data) {
+      headers["content-type"] = "application/json";
+      headers["idempotency-key"] = randomUUID();
+    }
+    const res = await fetch(config.b3iqApiUrl+endpoint, {
+      method:data ? "POST" : "GET", headers, body:data ? JSON.stringify(data) : undefined,
+      signal, redirect:"error",
+    });
+    if (!res.ok) {
+      const err = object(await res.json().catch(() => null));
+      const code = object(err.error).code ?? err.code;
+      if (endpoint === path && res.status === 404 && code === "agent_not_found") return null;
+      const hint = res.status === 403 ? "Check the service agent grant." : res.status === 429 ? "Capacity limit reached." : "Try strategies if this harness is unavailable.";
+      throw new Error(`${action} failed (HTTP ${res.status}). ${hint}`);
+    }
+    return res;
+  };
+  log("Checking managed agent");
+  const found = await request("Agent lookup",path);
+  if (found) {
+    const existing = object(await found.json());
+    const meta = object(existing.metadata);
+    const harness = object(existing.harness);
+    const profile = object(object(object(harness.auth).profiles).default);
+    if (existing.name !== name || meta.app !== "fork-arena" || meta.revision !== revision ||
+        existing.revision !== 1 || JSON.stringify(existing.secret_names) !== "[]" ||
+        harness.kind !== kind || harness.permissions !== "plan" || object(harness.mcp).b3os !== null ||
+        object(existing.egress).mode !== "deny" || profile.type !== "node" || profile.model !== config.model ||
+        JSON.stringify(object(existing.api).scopes) !== '["infer:run"]') {
+      throw new Error("Agent identity or permissions differ. No turn submitted.");
+    }
+    log("Agent verified");
+  } else {
+    const created = await request("Agent creation", "/v1/agents", {
+      name, ...definition, metadata:{app:"fork-arena",revision},
+    });
+    await created?.body?.cancel();
+    log("Agent created");
+  }
+  log("Submitting coding task");
+  let res = (await request("Turn", path+"/instances/puzzles/messages", { text:task, conversation:race }))!;
+  let content = "";
+  if (!res.headers.get("content-type")?.includes("text/event-stream")) {
+    const receipt = object(await res.json());
+    if (receipt.status === "queued" || receipt.status === "running" || res.status === 202) {
+      if (typeof receipt.id !== "string" || !/^ses_[\w-]+$/.test(receipt.id)) throw new Error("Missing session receipt");
+      res = (await request("Session events", "/v1/agents/sessions/"+receipt.id+"/events"))!;
+    } else if (receipt.status === "succeeded" || receipt.status === "completed") {
+      content = text(receipt.result);
+    } else throw new Error("No successful harness receipt");
+  }
+  if (res.headers.get("content-type")?.includes("text/event-stream")) content = await readTurn(res,log);
+  if (!content.trim() || content.length > 48_000) throw new Error("No usable harness candidate within the size limit");
+  return {content, duration_ms: Math.round(performance.now()-start), model:config.model, prompt_tokens:null, completion_tokens:null};
+}

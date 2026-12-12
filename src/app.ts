@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { GOALS, RACERS, repairGoals } from "./harness.ts";
 import { streamSSE } from "hono/streaming";
 import { RaceInProgressError } from "./arena.ts";
 import type { ForkArenaEngine } from "./arena.ts";
@@ -77,6 +79,9 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
 
   app.get("/api/strategies", (c) => {
     return c.json({
+      demo_mode: config.demoMode,
+      harnesses: config.demoMode ? [] : RACERS,
+      repair_goals: GOALS,
       strategies: SOLVER_STRATEGIES.map((s) => ({
         id: s.id,
         lane_index: s.lane_index,
@@ -96,7 +101,10 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     return c.json({ races, stats });
   });
 
-  app.post("/api/races", async (c) => {
+  app.post("/api/races", bodyLimit({ maxSize: 512_000 }), async (c) => {
+    if (c.req.header("sec-fetch-site") === "cross-site") {
+      return c.json({error:"cross_site",detail:"Launch from the arena."},403);
+    }
     let body: Record<string, unknown>;
     try {
       body = (await c.req.json()) as Record<string, unknown>;
@@ -104,6 +112,10 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
       return c.json({ error: "invalid_json", detail: "Request body must be valid JSON" }, 400);
     }
 
+    if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({error:"invalid_json"},400);
+    if (config.demoMode && body.solver === "harness") {
+      return c.json({ error:"demo_only", detail:"Managed harnesses require live mode. Simulate strategies instead." },400);
+    }
     const parsed = validateRaceInput(body);
     if (!parsed.ok) {
       return c.json({ error: "validation_error", detail: parsed.error }, 400);
@@ -418,18 +430,38 @@ function validateRaceInput(
       : (preset?.title ?? "Custom Speculative Race");
   const title = rawTitle.slice(0, 120);
 
-  const rawForkCount = body.fork_count ?? 5;
+  if (body.solver != null && body.solver !== "strategy" && body.solver !== "harness") {
+    return { ok:false, error:"Choose harness or strategy" };
+  }
+  const managed = body.solver === "harness";
+  if (body.brief != null && (typeof body.brief !== "string" || body.brief.length > 360)) {
+    return { ok:false, error:"Use a repair brief of up to 360 characters." };
+  }
+  const brief = String(body.brief ?? "").trim();
+  const goals = managed ? repairGoals(brief) : brief;
+  if (managed && (!preset || sourceCode !== preset.source_code || testCode !== preset.test_code ||
+      title !== preset.title || language !== preset.language)) {
+    return {ok:false,error:"Harnesses use the original built-in challenge. Reset the challenge or choose Strategies for custom code."};
+  }
+  if (managed && brief && !goals) return {ok:false,error:"Try a goal like minimal diff, clock skew or input validation. Choose Strategies for free-form instructions."};
+  if (/\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN .*PRIVATE KEY|(?:password|api[_-]?key|token)\s*[:=]\s*['"][^'"]{8,})/i.test([title, brief, sourceCode, testCode].join("\n"))) {
+    return {ok:false,error:"Remove credentials before starting a public race."};
+  }
+  const rawForkCount = body.fork_count ?? (managed ? 2 : 5);
   const forkCount =
     typeof rawForkCount === "number"
       ? Math.trunc(rawForkCount)
       : Number.parseInt(String(rawForkCount), 10);
-  if (!Number.isFinite(forkCount) || forkCount < 2 || forkCount > 5) {
+  if (!Number.isFinite(forkCount) || Number(rawForkCount) !== forkCount || forkCount < 2 || forkCount > 5) {
     return { ok: false, error: "fork_count must be an integer between 2 and 5" };
   }
 
+  if (managed && forkCount > RACERS.length) return {ok:false,error:"Choose two or three managed harnesses."};
   return {
     ok: true,
     value: {
+      solver: managed ? "harness" : "strategy",
+      brief: goals,
       title,
       preset_id: preset ? preset.id : null,
       language,

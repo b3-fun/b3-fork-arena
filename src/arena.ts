@@ -5,6 +5,7 @@ import type { B3IQClient, SandboxInfo } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
 import type { ArenaDB } from "./db.ts";
 import { createUnifiedDiff } from "./diff.ts";
+import { harnessStrategies, runHarness } from "./harness.ts";
 import { runtimeSpecForLanguage } from "./presets.ts";
 import {
   buildInitialMessages,
@@ -146,7 +147,8 @@ export class ForkArenaEngine {
     }
 
     const raceId = `race_${crypto.randomBytes(6).toString("hex")}`;
-    const strategies = selectStrategies(input.fork_count);
+    const managed = input.solver === "harness";
+    const strategies = managed ? harnessStrategies(input.fork_count) : selectStrategies(input.fork_count);
     const now = new Date().toISOString();
 
     const lanes: LaneRecord[] = strategies.map((strategy) => ({
@@ -160,7 +162,7 @@ export class ForkArenaEngine {
       sandbox_id: null,
       status: "queued",
       attempt: 1,
-      max_attempts: MAX_ATTEMPTS,
+      max_attempts: managed ? 1 : MAX_ATTEMPTS,
       infer_ms: null,
       exec_ms: null,
       total_ms: null,
@@ -183,6 +185,8 @@ export class ForkArenaEngine {
     const race: RaceRecord = {
       id: raceId,
       title: input.title,
+      solver: input.solver ?? "strategy",
+      brief: input.brief ?? "",
       preset_id: input.preset_id ?? null,
       language: input.language,
       source_code: input.source_code,
@@ -216,7 +220,7 @@ export class ForkArenaEngine {
     const controller = new AbortController();
     this.#runningControllers.set(raceId, controller);
 
-    const completion = this.#runRace(race, strategies, controller.signal)
+    const completion = this.#runRace(race, strategies, AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]))
       .catch((err) => {
         const msg = errorMessage(err);
         const finishedAt = new Date().toISOString();
@@ -378,7 +382,10 @@ export class ForkArenaEngine {
       let forkSemaphore: AsyncSemaphore | null = null;
       let useSequentialReuse = false;
 
-      if (forkableSupported) {
+      if (forkableSupported && race.solver === "harness") {
+        // Do not occupy test VMs while the harness instances are still writing.
+        forkSemaphore = new AsyncSemaphore(race.fork_count);
+      } else if (forkableSupported) {
         try {
           const forked = await this.#b3iq.forkSandbox(
             baseSandbox.id,
@@ -545,6 +552,9 @@ export class ForkArenaEngine {
                     signal,
                   );
                 } catch (forkErr) {
+                  if (race.solver === "harness") {
+                    throw new Error("Isolated test fork unavailable. No tests ran for this candidate.");
+                  }
                   if (parseConcurrencySlots(forkErr) !== null) {
                     fallbackToBaseReuse = true;
                   } else {
@@ -561,7 +571,7 @@ export class ForkArenaEngine {
                   this.#db.updateRace(race.id, {
                     sandboxes_total: createdSandboxIds.length + waveTotalCount,
                   });
-                  if (forkMs === null) {
+                  if (forkMs === null || race.solver === "harness") {
                     forkMs = forked.duration_ms;
                     forkTiming = forked.server_timing;
                     this.#db.updateRace(race.id, {
@@ -653,7 +663,9 @@ export class ForkArenaEngine {
       const finishedAt = new Date().toISOString();
       this.#db.updateRace(race.id, {
         status: finalStatus,
-        error_message: winnerInfo ? null : "All lanes failed to pass the test suite within 2 attempts",
+        error_message: winnerInfo ? null : race.solver === "harness"
+          ? "No verified passing fix. Check each lane’s log or try Strategies."
+          : "All lanes failed to pass the test suite within 2 attempts",
         finished_at: finishedAt,
       });
     } catch (err) {
@@ -878,6 +890,7 @@ export class ForkArenaEngine {
         diff_additions: lane.diff_additions,
         diff_deletions: lane.diff_deletions,
         is_winner: lane.is_winner,
+        ...(status === "testing" ? {candidate_code: lane.candidate_code, diff_text: lane.diff_text} : {}),
         error_message: lane.error_message,
       });
     };
@@ -892,6 +905,10 @@ export class ForkArenaEngine {
       testCode: race.test_code,
     });
 
+    if (race.brief) {
+      initialMessages[1].content += "\nRepair priorities (preserve the test contract): " + race.brief;
+    }
+    const managed = race.solver === "harness";
     let messages = initialMessages;
     let totalInferMs = 0;
     let promptTokens = 0;
@@ -900,19 +917,25 @@ export class ForkArenaEngine {
     let lastExitCode: number | null = null;
 
     try {
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+      for (let attempt = 1; attempt <= lane.max_attempts; attempt += 1) {
         signal.throwIfAborted();
         lane.attempt = attempt;
         updateStatus(attempt === 1 ? "thinking" : "retrying");
         appendLog(
           "system",
-          `Attempt ${attempt}/${MAX_ATTEMPTS}: requesting patch from ${race.model} (T=${strategy.temperature})...`,
+          managed ? `${strategy.label} · ${race.model} · one managed turn`
+            : `Attempt ${attempt}/${MAX_ATTEMPTS}: requesting patch from ${race.model} (T=${strategy.temperature})...`,
         );
 
         await inferSemaphore.acquire(signal);
         let completion;
         try {
-          completion = await this.#b3iq.chatCompletion({
+          completion = managed
+            ? await runHarness(this.#config, lane.lane_index, race.id, messages.map(m => m.content).join("\n\n"), note => {
+                appendLog("harness", note);
+                this.#db.updateLane(lane.id, {logs:lane.logs});
+              }, signal)
+            : await this.#b3iq.chatCompletion({
             model: race.model,
             messages,
             temperature: strategy.temperature,
@@ -928,6 +951,7 @@ export class ForkArenaEngine {
         if (completion.completion_tokens !== null) completionTokens += completion.completion_tokens;
 
         const candidateCode = extractCodeFromCompletion(completion.content);
+        if (candidateCode.length > 100_000) throw new Error("Candidate exceeds the 100 KB limit");
         const diffRes = createUnifiedDiff(race.source_code, candidateCode, runtime.sourceFilename);
 
         lane.infer_ms = totalInferMs;
@@ -949,6 +973,9 @@ export class ForkArenaEngine {
 
         const executeInSandbox = async (targetSandboxId: string) => {
           await this.#b3iq.writeFile(targetSandboxId, sourcePath, candidateCode, signal);
+          if (attempt > 1) {
+            await this.#b3iq.writeFile(targetSandboxId, `${WORKSPACE_DIR}/${runtime.testFilename}`, race.test_code, signal);
+          }
           return this.#b3iq.execCommand(targetSandboxId, runtime.testCommand, {
             cwd: WORKSPACE_DIR,
             timeoutMs: this.#config.execTimeoutMs,
@@ -975,6 +1002,25 @@ export class ForkArenaEngine {
         lane.exec_ms = lastExecMs;
         lane.exit_code = lastExitCode;
 
+        if (!race.demo_mode && execRes.exit_code === 0 && !execRes.timed_out) {
+          const output = execRes.stdout + execRes.stderr;
+          if (!diffRes.stats.hunks || !output.trim() || /^(?:Ran 0 tests|[#ℹ]\s+(?:pass|tests)\s+0)\b/m.test(output)) {
+            throw new Error("No verified fix. Expected a changed file and passing checks.");
+          }
+        }
+        if (execRes.exit_code === 0 && !execRes.timed_out && managed) {
+          // A process exiting cleanly without running the tests cannot win.
+          const python = race.language === "python";
+          const expected = race.test_code.match(python ? /^\s*def test_/gm : /^test\(/gm)?.length;
+          const report = execRes.stdout + "\n" + execRes.stderr;
+          const verified = python
+            ? report.match(/^Ran (\d+) tests?\b/m)?.[1] === String(expected) && /^OK\s*$/m.test(report)
+            : report.match(/^[#ℹ]\s+pass\s+(\d+)/m)?.[1] === String(expected) && /^[#ℹ]\s+fail\s+0\b/m.test(report);
+          if (!expected || !verified) {
+            throw new Error("No verified fix. Expected a changed file and a complete passing test report.");
+          }
+          appendLog("system", `Verified ${expected} passing checks from the shared suite`);
+        }
         if (execRes.exit_code === 0 && !execRes.timed_out) {
           const totalMs = roundMs(performance.now() - raceForkEnd);
           const won = claimWin(totalMs, lastExecMs);
@@ -996,7 +1042,7 @@ export class ForkArenaEngine {
           ? `Test execution timed out after ${this.#config.execTimeoutMs} ms`
           : `Tests exited with code ${execRes.exit_code ?? "null"}`;
 
-        if (attempt < MAX_ATTEMPTS) {
+        if (attempt < lane.max_attempts) {
           appendLog("retry", `${failSummary}. Feeding failure trace back for retry 2/${MAX_ATTEMPTS}...`);
           this.#emit(race.id, "lane.retry", {
             lane_id: lane.id,
@@ -1018,7 +1064,7 @@ export class ForkArenaEngine {
           lane.total_ms = totalMs;
           lane.error_message = failSummary;
           lane.finished_at = new Date().toISOString();
-          appendLog("verdict", `FAILED after ${MAX_ATTEMPTS} attempts (${failSummary})`);
+          appendLog("verdict", `FAILED on attempt ${attempt} (${failSummary})`);
           updateStatus("failed");
           this.#emit(race.id, "lane.completed", { lane });
         }

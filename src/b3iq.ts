@@ -523,6 +523,7 @@ export class HttpB3IQClient implements B3IQClient {
   ): Promise<ExecCommandResult> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    let bytes = 0;
     let buffer = "";
     let stdout = "";
     let stderr = "";
@@ -581,6 +582,11 @@ export class HttpB3IQClient implements B3IQClient {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 262144) {
+          await reader.cancel().catch(() => {});
+          throw new Error("Test output exceeded 256 KiB");
+        }
         buffer += decoder.decode(value, { stream: true });
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {

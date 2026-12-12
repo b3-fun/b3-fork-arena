@@ -102,6 +102,9 @@ export class ArenaDB {
       CREATE INDEX IF NOT EXISTS idx_lanes_race_id ON lanes(race_id, lane_index);
       CREATE INDEX IF NOT EXISTS idx_lanes_strategy ON lanes(strategy_id, status, is_winner);
     `);
+    if (!this.#db.prepare("SELECT name FROM pragma_table_info('races') WHERE name='brief'").get()) {
+      this.#db.exec("ALTER TABLE races ADD COLUMN brief TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   ping(): boolean {
@@ -118,13 +121,13 @@ export class ArenaDB {
   createRace(race: RaceRecord): void {
     const insertRace = this.#db.prepare(`
       INSERT INTO races (
-        id, title, preset_id, language, source_code, test_code, fork_count, model,
+        id, title, preset_id, language, source_code, test_code, fork_count, model, brief,
         status, base_sandbox_id, boot_ms, seed_ms, fork_ms, fork_mode, fork_timing_json,
         fork_fallback_reason, cleanup_ms, sandboxes_total, sandboxes_cleaned,
         winner_lane_id, winner_strategy, winner_total_ms, winner_exec_ms,
         error_message, demo_mode, created_at, finished_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
@@ -159,6 +162,7 @@ export class ArenaDB {
         race.test_code,
         race.fork_count,
         race.model,
+        race.brief ?? "",
         race.status,
         race.base_sandbox_id,
         race.boot_ms,
@@ -308,7 +312,7 @@ export class ArenaDB {
       if (lane.sandbox_id) observedSandboxes.add(lane.sandbox_id);
     }
     const minCompletedTotal =
-      status === "completed" && forkMode !== "sequential_reuse" && lanes.length > 0
+      status === "completed" && forkMode !== "sequential_reuse" && lanes.length > 0 && !lanes.some(l => l.strategy_id.startsWith("harness:"))
         ? 1 + lanes.length
         : 0;
     const rawTotal = Number(row.sandboxes_total);
@@ -323,6 +327,8 @@ export class ArenaDB {
     return {
       id: String(row.id),
       title: String(row.title),
+      brief: String(row.brief ?? ""),
+      solver: lanes.some(l => l.strategy_id.startsWith("harness:")) ? "harness" : "strategy",
       preset_id: row.preset_id === null ? null : String(row.preset_id),
       language: String(row.language) as SupportedLanguage,
       source_code: String(row.source_code),

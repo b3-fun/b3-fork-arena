@@ -1,6 +1,6 @@
 # Fork Arena
 
-**Which fix passes the same tests first?** Race up to five strategies on one bug. See which passed immediately, which needed a retry and which failed. Select a lane to inspect its patch and test output.
+**Which fix passes first?** Race OpenCode, Codex and optionally Claude Code on one bug. Follow their turns, compare patches and check the winning solution against the same tests.
 
 <p align="center">
   <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
@@ -25,11 +25,11 @@
 
 ## Compare fixes
 
-1. Pick a challenge such as **Token Bucket** or **Mini SQL**. **Edit code** opens the source and tests together.
-2. Choose **2**, **3** or **5 lanes** and start the race. **View shared tests** shows the suite every lane receives. The first passing solution wins. A failing lane can try once more.
-3. Select a strategy for its diff, **Checks** for test results or **Log** for the execution record. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
+1. Choose **Harnesses** for two or three managed coding agents. Pick a built-in challenge and describe your repair goals. Review which goals matched before starting.
+2. For your own Python or JavaScript regression, select **Strategies** and **Edit code**. Compare two, three or five approaches using one model. Each strategy can retry once.
+3. Start the race. The first passing fix wins. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 
-The opening animation is a local example. **Replay example** creates no race or history entry. Use **New race** to return to it after viewing a saved run.
+Harnesses get one read-only turn each. Only the built-in challenge and recognized goals reach them. A fresh conversation per race keeps examples separate. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
 
 ## Run locally
 
@@ -45,7 +45,9 @@ Open [localhost:8000](http://127.0.0.1:8000). **Simulate** generates sample patc
 
 ## Run live
 
-Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference and sandbox access. The service seeds a base microVM with the source and tests, then requests copy-on-write forks for the competing strategies. `B3IQ_MODEL` defaults to `b3os/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
+Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference, sandbox and agent access. Live harnesses require `agents:read`, `agents:write`, `agents:run` and permission to grant `infer:run` on a tool-capable model. Each enabled harness uses a reusable managed agent and instance with a 120-second turn limit. Existing agents with mismatched settings are rejected. Test VMs are separate from these instances.
+
+The service seeds a base microVM with the source and tests, then requests copy-on-write forks to test candidate patches. `B3IQ_MODEL` defaults to `b3os/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
 
 Check the execution mode before comparing times. Sandbox availability can cause lanes to run in waves, in separately created VMs or sequentially in a shared VM. Waiting can affect results. History can include simulated runs and multiple execution modes.
 
@@ -60,7 +62,9 @@ For a local live run, unset `DEMO_MODE`, configure `B3IQ_API_URL` and supply `B3
 | Python | `solution.py` | `python3 -m unittest -v test_solution.py` |
 | JavaScript | `solution.mjs` | `node --test test_solution.mjs` |
 
-Fetch the built-in challenges and strategies with `GET /api/presets` and `GET /api/strategies`. Start a run with `POST /api/races` and follow `GET /api/races/:id/stream`.
+Fetch the built-in challenges and strategies with `GET /api/presets` and `GET /api/strategies`. Start a run with `POST /api/races` and follow `GET /api/races/:id/stream`. Set `solver` to `harness` with `preset_id`, `fork_count` of 2 or 3 and an optional `brief`. Omitting `solver` keeps the strategy API.
+
+[Run the 20-case browser benchmark](./benchmarks/README.md) to capture screenshots, test outcomes and timings.
 
 ---
 
