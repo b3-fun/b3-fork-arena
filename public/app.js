@@ -570,8 +570,18 @@ function comparisonAxis(scale) {
 
 // A local illustration only. It never creates a race, a history row, or an export.
 let previewFrame = 0;
-function renderIdleLanes(replay = false) {
+let previewActivity;
+function stopPreview() {
   cancelAnimationFrame(previewFrame);
+  previewActivity?.end("Replay stopped", { tone: "warning" });
+  previewActivity = null;
+}
+
+function renderIdleLanes(replay = false) {
+  stopPreview();
+  const replayRun = replay ? window.B3Activity?.start({ title: "Example race", mode: "sample" }) : null;
+  previewActivity = replayRun;
+  replayRun?.log("Example", "Replaying simulated times and results");
   els.raceSummary.hidden = true;
   document.getElementById("suite-evidence").hidden = true;
   document.querySelector(".pit-toolbar").hidden = true;
@@ -622,6 +632,11 @@ function renderIdleLanes(replay = false) {
       row.time.textContent = formatMs(ms);
       if (row.state.dataset.phase === status) return;
       row.state.dataset.phase = status;
+      if (done || status === "Retrying") {
+        replayRun?.log(`Lane ${i + 1}`, `${status} · ${formatMs(ms)}`, {
+          tone: failed || !done ? "warning" : "success",
+        });
+      }
       row.btn.classList.toggle("is-winner", winner);
       row.btn.classList.toggle("in-progress", !done);
       row.btn.classList.toggle("is-failed", failed);
@@ -630,6 +645,10 @@ function renderIdleLanes(replay = false) {
       row.attempts.innerHTML = attemptCell(retry ? "Fail" : test, "First") + attemptCell(retry ? test : null, "Retry");
     });
     if (elapsed < Math.max(...finish)) previewFrame = requestAnimationFrame(step);
+    else if (replayRun) {
+      replayRun.end("Replay complete");
+      previewActivity = null;
+    }
   }
   step(start);
 }
@@ -933,11 +952,12 @@ function formatFallbackBadgeLabel(race) {
 }
 
 function renderRace(race) {
-  cancelAnimationFrame(previewFrame);
+  stopPreview();
   document.querySelector(".pit-toolbar").hidden = false;
   document.getElementById("race-preview").hidden = true;
   const savedScrolls = captureTerminalScrollPositions();
   state.currentRace = race;
+  if (raceObserver?.id === race.id) raceObserver.record(race);
   els.raceSummary.hidden = false;
   els.pitRaceTitle.textContent = race.title || "";
   renderSuite(race);
@@ -1424,7 +1444,59 @@ function stopFallbackPolling() {
   }
 }
 
+// A snapshot, a progress event and a poll can all report the same transition.
+let raceObserver;
+function observeRace(id, run) {
+  const seen = new Set();
+  let finished = false;
+  function once(key, tool, text, tone = "info") {
+    if (finished || seen.has(key)) return;
+    seen.add(key);
+    run?.log(tool, text, { tone });
+  }
+  function end(label, tone) {
+    if (finished) return;
+    finished = true;
+    run?.end(label, { tone });
+  }
+  function record(race) {
+    if (finished) return;
+    const demo = simulated(race);
+    if (Number.isFinite(race.boot_ms)) {
+      once("base", "VM", `${demo ? "Simulated boot" : "Base ready"} · ${formatMs(race.boot_ms)}`);
+    }
+    if (Number.isFinite(race.fork_ms)) {
+      const fallback = !demo && (race.fork_mode !== "fork" || race.fork_fallback_reason);
+      const mode = demo ? "Simulated setup" : fallback ? formatFallbackBadgeLabel(race) : "Copy-on-write forks";
+      once("fork", "Fork", `${mode} · ${formatMs(race.fork_ms)}`, fallback ? "warning" : "info");
+    }
+    if (race.status === "failed") return end("Race failed", "error");
+    if (race.lanes.some(l => l.status === "thinking")) {
+      once("thinking", "Agents", demo ? "Simulating fixes" : "Writing candidate fixes");
+    }
+    if (race.lanes.some(l => l.status === "testing")) {
+      once("tests", "Tests", demo ? "Simulating test results" : "Checking fixes against the same suite");
+    }
+    race.lanes.forEach((lane, i) => {
+      const label = `Lane ${i + 1}`;
+      if (lane.status === "retrying") once("retry" + i, label, "Retrying after a failed test", "warning");
+      if (lane.status !== "passed" && lane.status !== "failed") return;
+      const passed = lane.status === "passed";
+      const result = passed ? (lane.is_winner ? "First pass" : "Passed") : "Failed";
+      const duration = Number.isFinite(lane.total_ms) ? ` · ${formatMs(lane.total_ms)}` : "";
+      once("result" + i, label, result + duration, passed ? "success" : "warning");
+    });
+    if (race.status === "completed") {
+      const passed = race.lanes.filter(l => l.status === "passed").length;
+      end(`${demo ? "Simulated · " : ""}${passed}/${race.lanes.length} passed`, passed ? "success" : "warning");
+    }
+  }
+  return { id, record, once, end };
+}
+
 function closeActiveStream() {
+  raceObserver?.end("Stopped following race", "warning");
+  raceObserver = null;
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
@@ -1466,16 +1538,25 @@ function mergePolledRace(current, incoming) {
 
 function startFallbackPolling(raceId) {
   if (state.pollTimer || state.sseConnected) return;
+  const source = state.eventSource;
+  const stale = () => source !== state.eventSource || state.sseConnected || state.currentRace?.id !== raceId;
+  let pending = false, misses = 0;
+  raceObserver?.once("poll", "Updates", "Stream interrupted · checking for results", "warning");
   state.pollTimer = setInterval(async () => {
     if (state.sseConnected) {
       stopFallbackPolling();
       return;
     }
+    if (pending || stale()) return;
+    pending = true;
     try {
-      const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
-      if (!res.ok) return;
+      const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, {
+        cache: "no-store", signal: AbortSignal.timeout(15000),
+      });
       const data = await res.json().catch(() => null);
-      if (!data?.race) return;
+      if (stale()) return;
+      if (!res.ok || !data?.race) throw Object.assign(new Error("Unavailable"), {status: res.status});
+      misses = 0;
       const merged = mergePolledRace(state.currentRace, data.race);
       if (merged.winner_lane_id && !state.activeDiffLaneId) {
         state.activeDiffLaneId = merged.winner_lane_id;
@@ -1485,8 +1566,15 @@ function startFallbackPolling(raceId) {
         closeActiveStream();
         void loadHistory();
       }
-    } catch {
-      // ignore transient poll failures
+    } catch (err) {
+      if (!stale() && ([401, 403, 404].includes(err.status) || ++misses >= 5)) {
+        raceObserver?.end("Race updates unavailable", "error");
+        clearCurrentRaceView();
+        showToast("Reopen the race from history to resume updates.");
+        void loadHistory();
+      }
+    } finally {
+      pending = false;
     }
   }, 1000);
 }
@@ -1510,7 +1598,11 @@ async function launchRace(event) {
     return;
   }
 
+  raceSelection++;
   closeActiveStream();
+  stopPreview();
+  const run = window.B3Activity?.start({ title: "Race strategies", mode: state.demoMode ? "demo" : "live" });
+  run?.log("Arena", `Requesting ${fork_count} lanes for one suite`);
   state.isLaunching = true;
   syncLaunchControls();
 
@@ -1531,6 +1623,7 @@ async function launchRace(event) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showFormError(data.detail || data.error || `Request failed (HTTP ${res.status})`);
+      run?.end(res.status === 409 ? "A race is already running" : "Race not started", { tone: "error" });
       if (res.status === 409 && data.active_race_id) {
         void loadRaceById(data.active_race_id, { scroll: false });
       }
@@ -1540,9 +1633,10 @@ async function launchRace(event) {
     setEditorsCollapsed(true);
     state.activeDiffLaneId = null;
     renderRace(data.race);
-    attachRaceStream(data.race.id);
+    attachRaceStream(data.race.id, run);
     els.raceSummary.scrollIntoView({ block: "start" });
   } catch (err) {
+    run?.end("Race request failed", { tone: "error" });
     showFormError(err instanceof Error ? err.message : "Failed to launch race");
   } finally {
     state.isLaunching = false;
@@ -1550,14 +1644,22 @@ async function launchRace(event) {
   }
 }
 
-function attachRaceStream(raceId) {
+function attachRaceStream(raceId, run) {
   closeActiveStream();
+  raceObserver = observeRace(raceId, run || window.B3Activity?.start({
+    title: "Follow race", mode: simulated(state.currentRace) ? "demo" : "live",
+  }));
+  raceObserver.record(state.currentRace);
+  if (!isRaceActive(state.currentRace)) return;
+  raceObserver.once("start", "Arena", simulated(state.currentRace) ? "Simulation started" : "Race in progress");
   const es = new EventSource(`./api/races/${encodeURIComponent(raceId)}/stream`);
   state.eventSource = es;
 
   const markSseAlive = () => {
+    if (es !== state.eventSource) return false;
     state.sseConnected = true;
     stopFallbackPolling();
+    return true;
   };
 
   // Start fallback polling ONLY if SSE fails to open within 2.5s (e.g. proxy buffering/blocking).
@@ -1568,7 +1670,7 @@ function attachRaceStream(raceId) {
   }, 2500);
 
   es.onopen = () => {
-    markSseAlive();
+    if (!markSseAlive()) return;
   };
 
   const parseData = (e) => {
@@ -1580,7 +1682,7 @@ function attachRaceStream(raceId) {
   };
 
   es.addEventListener("snapshot", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev?.payload?.race) return;
     state.activeVms = Number(ev.payload.active_vms ?? 0);
@@ -1588,7 +1690,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.started", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? 0);
@@ -1596,7 +1698,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.base_ready", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? 1);
@@ -1610,7 +1712,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.forked", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.activeVms = Number(ev.payload.active_vms ?? state.currentRace.fork_count + 1);
@@ -1647,7 +1749,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("lane.status", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     const lane = state.currentRace.lanes.find((l) => l.id === ev.payload.lane_id);
@@ -1677,7 +1779,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("lane.log", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     const lane = state.currentRace.lanes.find((l) => l.id === ev.payload.lane_id);
@@ -1687,7 +1789,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("lane.completed", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev?.payload?.lane || !state.currentRace) return;
     const idx = state.currentRace.lanes.findIndex((l) => l.id === ev.payload.lane.id);
@@ -1705,7 +1807,7 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.error", (e) => {
-    markSseAlive();
+    if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     state.currentRace.status = "failed";
@@ -1722,16 +1824,18 @@ function attachRaceStream(raceId) {
   });
 
   es.addEventListener("race.finished", (e) => {
+    if (!markSseAlive()) return;
     const ev = parseData(e);
-    closeActiveStream();
     if (ev?.payload?.race) {
       state.activeVms = Number(ev.payload.active_vms ?? 0);
       renderRace(ev.payload.race);
     }
+    closeActiveStream();
     void loadHistory();
   });
 
   es.onerror = () => {
+    if (state.eventSource !== es) return;
     state.sseConnected = false;
     if (state.currentRace && !isRaceActive(state.currentRace)) {
       closeActiveStream();
@@ -1852,9 +1956,10 @@ function renderHistoryTable(races) {
     .join("");
 }
 
+let raceSelection = 0;
 async function loadRaceById(raceId, options = {}) {
   const shouldScroll = options.scroll !== false;
-  closeActiveStream();
+  const selection = ++raceSelection;
   try {
     const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { cache: "no-store" });
     if (!res.ok) {
@@ -1862,9 +1967,11 @@ async function loadRaceById(raceId, options = {}) {
       return;
     }
     const data = await res.json();
+    if (selection !== raceSelection) return;
+    closeActiveStream();
     state.activeDiffLaneId = data.race.winner_lane_id || null;
     renderRace(data.race);
-    if (["booting", "forking", "racing"].includes(data.race.status)) {
+    if (isRaceActive(data.race)) {
       attachRaceStream(data.race.id);
     }
     if (shouldScroll) {
@@ -1876,6 +1983,7 @@ async function loadRaceById(raceId, options = {}) {
 }
 
 function clearCurrentRaceView() {
+  raceSelection++;
   closeActiveStream();
   stopElapsedLoop();
   state.currentRace = null;
