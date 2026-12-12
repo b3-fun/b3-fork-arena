@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -20,7 +20,7 @@ import { loadConfig, sanitizeApiKey } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
 import { createUnifiedDiff } from "../src/diff.ts";
 import { DEMO_REFERENCE_SOLUTIONS, PRESET_CHALLENGES } from "../src/presets.ts";
-import { buildRetryMessages, extractCodeFromCompletion, readSuiteResult } from "../src/strategies.ts";
+import { buildRetryMessages, extractCodeFromCompletion, readSuiteResult, repairRegion } from "../src/strategies.ts";
 import type { RaceRecord } from "../src/types.ts";
 
 interface MockCreateResponse {
@@ -142,9 +142,9 @@ function createMockB3IQServer() {
       res.writeHead(200,{"content-type":"text/event-stream"});
       res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
       await new Promise(r => setTimeout(r,fail ? 50 : 15));
-      if (policy.failure === "tool-loop") {
+      if (policy.failure === "tool-loop" || policy.failure === "glob-loop") {
         for (let i = 0; i < 4; i++) {
-          const data = {type:"harness.tool.completed",job_id:"ses_other",data:{tool:"Write",ok:false}};
+          const data = {type:"harness.tool.completed",job_id:"ses_other",data:policy.failure === "tool-loop" ? {tool:"Write",ok:false} : {tool:"glob",ok:true}};
           res.write("event: session.output\ndata: "+JSON.stringify({data})+"\n\n");
         }
       }
@@ -1245,6 +1245,14 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(mock.turns.length,1);
   });
 
+  it("detects a loop of successful searches on an empty workspace", async () => {
+    mock.reset();
+    mock.policy.failure = "glob-loop";
+    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "search_1", "test", () => {}, new AbortController().signal);
+    const steers = mock.state.authHeadersSeen.filter(r => r.pathname.endsWith("/steer"));
+    assert.deepEqual(steers.map(r => r.pathname), ["/v1/agents/sessions/ses_current/steer"]);
+  });
+
   it("cancels only the active managed turn after a lane abort", async () => {
     mock.reset();
     const controller = new AbortController();
@@ -1308,6 +1316,65 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
         payload.summary.includes(c.expected.contains),
         `Eval case ${c.id} summary "${payload.summary}" did not contain "${c.expected.contains}"`,
       );
+    }
+  });
+});
+
+describe("Mini SQL repair fixture", () => {
+  const preset = PRESET_CHALLENGES.find(p => p.id === "mini-sql-3vl")!;
+  const marker = "// --- Provided SQL parser (unchanged) ---";
+
+  it("keeps the shared parser out of the repair region on built-in, managed runs only", () => {
+    const { snippet, suffix } = repairRegion(preset.id, preset.source_code);
+    assert.match(snippet, /function priority/);
+    assert.match(snippet, /function evaluate/);
+    assert.doesNotMatch(snippet, /function parseWhere/);
+    assert.match(suffix, /function parseWhere/);
+    assert.equal(snippet + suffix, preset.source_code);
+    assert.equal(repairRegion(null, preset.source_code).snippet, preset.source_code);
+  });
+
+  it("starts with three genuine assertion failures in the unchanged shared suite", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-sql-"));
+    try {
+      fs.writeFileSync(path.join(dir, preset.source_filename), preset.source_code);
+      fs.writeFileSync(path.join(dir, preset.test_filename), preset.test_code);
+      const env = { ...process.env };
+      delete env.NODE_TEST_CONTEXT;
+      const child = spawnSync(process.execPath, ["--test", "--test-reporter=tap", preset.test_filename], {
+        cwd: dir, env, encoding: "utf8", timeout: 5000,
+      });
+      assert.equal(child.status, 1, child.stderr);
+      assert.match(child.stdout, /^# tests 3$/m);
+      assert.match(child.stdout, /^# fail 3$/m);
+      assert.equal(child.stdout.match(/ERR_ASSERTION/g)?.length, 3, child.stdout);
+    } finally {
+      fs.rmSync(dir, {recursive:true, force:true});
+    }
+  });
+
+  it("accepts arbitrary column names, nested predicates and quoted literals, deferring priority to the caller", async () => {
+    const parts = preset.source_code.split(marker);
+    assert.equal(parts.length, 2);
+    // Only the test module exports the private parser. Load the exact supplied
+    // suffix independently so it cannot depend on any particular solver's code.
+    const src = parts[1] + "\nexport { parseWhere };";
+    const {parseWhere} = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+    const priority = (op: string) => op === "AND" ? 2 : 1;
+    const where = "parcel_1 >= -2.5 or Zone in ('O''Brien, AND', NULL, 3) and shade IS not null";
+    const a = {type:"CMP", col:"parcel_1", op:">=", value:-2.5};
+    const b = {type:"IN", col:"Zone", values:["O'Brien, AND", null, 3]};
+    const c = {type:"IS_NULL", col:"shade", negated:true};
+    assert.deepEqual(parseWhere(where, priority), {type:"OR", left:a, right:{type:"AND", left:b, right:c}});
+    assert.deepEqual(parseWhere(where, () => 1), {type:"AND", left:{type:"OR", left:a, right:b}, right:c});
+    assert.deepEqual(parseWhere('not (shade IS NULL or Zone != "OR")', priority), {
+      type:"NOT", expr:{
+        type:"OR", left:{type:"IS_NULL", col:"shade", negated:false},
+        right:{type:"CMP", col:"Zone", op:"!=", value:"OR"},
+      },
+    });
+    for (const invalid of ["Zone = 'unfinished", "n IN (2,)", "n = 6 junk", "(n < 1", "n = 3 @"]) {
+      assert.throws(() => parseWhere(invalid, priority), SyntaxError);
     }
   });
 });

@@ -111,6 +111,15 @@ export function readSuiteResult(language: SupportedLanguage, expected: number, o
   return {reportedCount, passedCount, failedCount, covered, complete: covered && passedCount === expected && failedCount === 0};
 }
 
+// Keep the common lexer/parser byte-identical across both managed lanes. The
+// editable snippet owns all query behavior, including operator precedence.
+export function repairRegion(preset: string | null, source: string) {
+  const marker = "\n// --- Provided SQL parser (unchanged) ---";
+  const split = preset === "mini-sql-3vl" ? source.indexOf(marker) : -1;
+  if (split < 0) return { snippet: source, suffix: "" };
+  return { snippet: source.slice(0, split), suffix: source.slice(split) };
+}
+
 export function buildInitialMessages(params: {
   strategy: SolverStrategy;
   language: SupportedLanguage;

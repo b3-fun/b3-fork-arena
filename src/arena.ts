@@ -12,6 +12,7 @@ import {
   buildRetryMessages,
   extractCodeFromCompletion,
   readSuiteResult,
+  repairRegion,
   suiteSize,
   selectStrategies,
 } from "./strategies.ts";
@@ -904,10 +905,11 @@ export class ForkArenaEngine {
       });
     };
 
+    const { snippet, suffix } = repairRegion(managed ? race.preset_id : null, race.source_code);
+    if (suffix) appendLog("system", "Shared SQL parser · Comparing query implementations");
     const contract = managed ? [
       findPresetById(race.preset_id)?.bug_summary,
-      race.preset_id === "mini-sql-3vl" &&
-        "Use a token cursor with recursive descent for expressions. Consume both operands even when a boolean result is known. Keep UNKNOWN distinct from false. Sort nulls last in either direction and preserve equal-key order. Declare each helper exactly once.",
+      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. Keep SQL UNKNOWN distinct from false. Sort nulls last in either direction and preserve equal-key order.",
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
         : "Keep the public Python API and signatures. Use concise standard-library code.",
@@ -920,7 +922,7 @@ export class ForkArenaEngine {
       title: race.title,
       sourceFilename: runtime.sourceFilename,
       testFilename: runtime.testFilename,
-      sourceCode: race.source_code,
+      sourceCode: snippet,
       testCode: race.test_code,
       contract,
     });
@@ -974,7 +976,8 @@ export class ForkArenaEngine {
         if (completion.prompt_tokens !== null) promptTokens += completion.prompt_tokens;
         if (completion.completion_tokens !== null) completionTokens += completion.completion_tokens;
 
-        const candidateCode = extractCodeFromCompletion(completion.content);
+        const proposal = extractCodeFromCompletion(completion.content);
+        const candidateCode = proposal + suffix;
         if (candidateCode.length > 100_000) throw new Error("Candidate exceeds the 100 KB limit");
         const diffRes = createUnifiedDiff(race.source_code, candidateCode, runtime.sourceFilename);
 
@@ -1065,7 +1068,7 @@ export class ForkArenaEngine {
           });
           messages = buildRetryMessages({
             initialMessages,
-            previousCode: candidateCode,
+            previousCode: proposal,
             language: race.language,
             sourceFilename: runtime.sourceFilename,
             exitCode: execRes.exit_code,

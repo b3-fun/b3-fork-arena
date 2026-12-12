@@ -370,13 +370,13 @@ if __name__ == "__main__":
     difficulty: "Hard",
     language: "javascript",
     description:
-      "An in-memory SQL filter/sorter gets operator precedence wrong (OR before AND), breaks SQL NULL three-valued logic, mutates caller rows, and sorts numbers as strings.",
+      "An in-memory SQL filter/sorter gives AND and OR equal precedence, breaks SQL NULL three-valued logic, mutates caller rows, and sorts numbers as strings.",
     bug_summary:
-      "Flat left-to-right boolean parsing ignores NOT > AND > OR, treats null != x as true, mutates input array, and compares numbers lexicographically.",
+      "AND and OR share a priority, null != x returns true, sorting changes the input array and numbers compare as strings.",
     source_filename: "solution.mjs",
     test_filename: "test_solution.mjs",
     test_command: ["node", "--test", "test_solution.mjs"],
-    source_code: `/**
+    source_code: String.raw`/**
  * Execute a structured mini-SQL query against an array of row objects without mutating rows.
  *
  * query shape:
@@ -391,7 +391,8 @@ export function executeQuery(rows, query = {}) {
   let result = rows; // BUG: mutates caller array on sort
 
   if (query.where && query.where.trim()) {
-    result = result.filter((row) => evaluateBrokenWhere(row, query.where));
+    const tree = parseWhere(query.where, priority);
+    result = result.filter((row) => evaluate(tree, row));
   }
 
   if (Array.isArray(query.orderBy) && query.orderBy.length > 0) {
@@ -413,25 +414,20 @@ export function executeQuery(rows, query = {}) {
   return result.slice(offset, end);
 }
 
-function evaluateBrokenWhere(row, where) {
-  // BUG: splits left-to-right ignoring parentheses and NOT > AND > OR precedence
-  const parts = where.split(/\\s+(AND|OR)\\s+/i);
-  let acc = evalAtom(row, parts[0]);
-  for (let i = 1; i < parts.length; i += 2) {
-    const op = parts[i].toUpperCase();
-    const rhs = evalAtom(row, parts[i + 1]);
-    acc = op === "AND" ? acc && rhs : acc || rhs;
-  }
-  return acc;
+// parseWhere calls this for AND and OR. Larger numbers bind tighter.
+function priority(op) {
+  return 1; // BUG: equal priorities group the expression left to right.
 }
 
-function evalAtom(row, expr) {
-  const m = expr.trim().match(/^(\\w+)\\s*(=|!=|>=|<=|>|<)\\s*(.+)$/);
-  if (!m) return false;
-  const [, col, op, rawVal] = m;
-  const lhs = row[col];
-  const rhs = parseLiteral(rawVal.trim());
-  // BUG: does not implement SQL three-valued logic for NULL comparisons
+function evaluate(node, row) {
+  // BUG: JavaScript booleans and comparisons lose SQL UNKNOWN.
+  if (node.type === "NOT") return !evaluate(node.expr, row);
+  if (node.type === "AND") return evaluate(node.left, row) && evaluate(node.right, row);
+  if (node.type === "OR") return evaluate(node.left, row) || evaluate(node.right, row);
+  const lhs = row[node.col];
+  if (node.type === "IS_NULL") return node.negated ? lhs != null : lhs == null;
+  if (node.type === "IN") return node.values.includes(lhs);
+  const { op, value: rhs } = node;
   if (op === "=") return lhs === rhs;
   if (op === "!=") return lhs !== rhs;
   if (op === ">") return lhs > rhs;
@@ -441,13 +437,86 @@ function evalAtom(row, expr) {
   return false;
 }
 
-function parseLiteral(raw) {
-  if (/^null$/i.test(raw)) return null;
-  if ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"'))) {
-    return raw.slice(1, -1);
+// --- Provided SQL parser (unchanged) ---
+// Parse syntax only. The caller supplies binary precedence and evaluates the tree.
+function parseWhere(input, priority) {
+  const sql = input.trim();
+  const lexeme = /\s*('(?:''|[^'])*'|"(?:""|[^"])*"|[a-z_]\w*|[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|!=|>=|<=|[=><(),])/iy;
+  const tokens = [];
+  while (lexeme.lastIndex < sql.length) {
+    const start = lexeme.lastIndex;
+    const match = lexeme.exec(sql);
+    if (!match) throw new SyntaxError("Invalid WHERE token at " + start);
+    tokens.push(match[1]);
   }
-  const num = Number(raw);
-  return Number.isNaN(num) ? raw : num;
+  let cursor = 0;
+  const peek = () => tokens[cursor]?.toUpperCase();
+  function take(expected) {
+    if (cursor >= tokens.length || (expected && peek() !== expected)) {
+      throw new SyntaxError("Expected " + (expected || "token") + " at token " + cursor);
+    }
+    return tokens[cursor++];
+  }
+  function literal() {
+    const raw = take();
+    if (raw[0] === "'") return raw.slice(1, -1).replaceAll("''", "'");
+    if (raw[0] === '"') return raw.slice(1, -1).replaceAll('""', '"');
+    if (raw.toUpperCase() === "NULL") return null;
+    if (Number.isFinite(Number(raw))) return Number(raw);
+    throw new SyntaxError("Expected a quoted string, number or NULL");
+  }
+  function primary() {
+    if (peek() === "NOT") {
+      take();
+      return { type: "NOT", expr: primary() };
+    }
+    if (peek() === "(") {
+      take();
+      const node = expression();
+      take(")");
+      return node;
+    }
+    const col = take();
+    if (!/^[a-z_]\w*$/i.test(col)) throw new SyntaxError("Expected column");
+    if (peek() === "IS") {
+      take();
+      const negated = peek() === "NOT";
+      if (negated) take();
+      take("NULL");
+      return { type: "IS_NULL", col, negated };
+    }
+    if (peek() === "IN" || peek() === "NOT") {
+      const negated = peek() === "NOT";
+      if (negated) take();
+      take("IN");
+      take("(");
+      const values = [literal()];
+      while (peek() === ",") {
+        take();
+        values.push(literal());
+      }
+      take(")");
+      const node = { type: "IN", col, values };
+      return negated ? { type: "NOT", expr: node } : node;
+    }
+    const op = take();
+    if (!["=", "!=", ">", "<", ">=", "<="].includes(op)) throw new SyntaxError("Expected comparison");
+    return { type: "CMP", col, op, value: literal() };
+  }
+  function expression(minimum = -Infinity) {
+    let left = primary();
+    while (peek() === "AND" || peek() === "OR") {
+      const type = peek();
+      const rank = priority(type);
+      if (rank <= minimum) break;
+      take();
+      left = { type, left, right: expression(rank) };
+    }
+    return left;
+  }
+  const root = expression();
+  if (cursor !== tokens.length) throw new SyntaxError("Unexpected trailing WHERE tokens");
+  return root;
 }
 `,
     test_code: `import test from "node:test";

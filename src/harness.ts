@@ -121,7 +121,7 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let bytes = 0, buffer = "", chunks = "", result = "", terminal = false, noticesSent = 0;
-  let calls = 0, tools = 0, failed = 0;
+  let calls = 0, tools = 0, failed = 0, completed = 0, steered = false;
   async function frame(raw: string) {
     const lines = raw.split(/\r?\n/);
     const data = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
@@ -154,7 +154,11 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
       if (type === "harness.model.completed") note = `Model call ${++calls} completed`;
       if (type === "harness.turn.started" && value.source === "steer") note = "Agent received guidance";
       if (noticesSent++ < 24 || type === "harness.turn.completed") log(note);
-      if (type === "harness.tool.completed" && value.ok === false && failed === 2) await onBlocked();
+      // A successful search of an empty workspace can loop just like a denied write.
+      if (type === "harness.tool.completed" && !steered && (++completed >= 3 || failed >= 2)) {
+        steered = true;
+        await onBlocked();
+      }
     }
     if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
       const message = turnFailure(type, value);
