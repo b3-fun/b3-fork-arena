@@ -1,3 +1,5 @@
+B3UI.mount();
+
 const ICON_CHECK_12 =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m5.5 8.2 1.7 1.7 3.3-3.5"/></svg>';
 
@@ -38,6 +40,7 @@ const LANE_STATUS_RANK = {
 
 const state = {
   presets: [],
+  forkCount: 5,
   strategies: [],
   activePresetId: null,
   currentRace: null,
@@ -79,7 +82,6 @@ const els = {
   raceForm: document.getElementById("race-form"),
   inputTitle: document.getElementById("input-title"),
   selectLanguage: document.getElementById("select-language"),
-  inputForkCount: document.getElementById("input-fork-count"),
   forkCountSeg: document.getElementById("fork-count-seg"),
   btnLaunch: document.getElementById("btn-launch"),
   btnLaunchLabel: document.getElementById("btn-launch-label"),
@@ -279,7 +281,7 @@ function syncRuntimePill() {
 }
 
 function syncLaunchControls() {
-  const count = Number(els.inputForkCount.value) || 5;
+  const count = state.forkCount;
   const active = state.isLaunching || isRaceActive(state.currentRace);
   els.btnLaunch.disabled = active;
   if (state.isLaunching) {
@@ -447,7 +449,7 @@ function updateEditorMeta() {
 
 function setForkCount(count) {
   const normalized = [2, 3, 5].includes(Number(count)) ? Number(count) : 5;
-  els.inputForkCount.value = String(normalized);
+  state.forkCount = normalized;
   for (const btn of els.forkCountSeg.querySelectorAll("button[data-fork-count]")) {
     const active = Number(btn.dataset.forkCount) === normalized;
     btn.classList.toggle("active", active);
@@ -457,7 +459,7 @@ function setForkCount(count) {
 }
 
 function updateForkCountUI() {
-  const count = Number(els.inputForkCount.value) || 5;
+  const count = state.forkCount;
   syncLaunchControls();
   if (!state.currentRace) {
     els.kpiForkHeading.textContent = `${count}× fork`;
@@ -586,7 +588,7 @@ function renderIdleLanes(replay = false) {
   document.getElementById("suite-evidence").hidden = true;
   document.querySelector(".pit-toolbar").hidden = true;
   document.getElementById("race-preview").hidden = false;
-  const count = Number(els.inputForkCount.value) || 5;
+  const count = state.forkCount;
   const strategies = state.strategies.slice(0, count);
   els.pitRaceTitle.textContent = "Example · Simulated times and results";
   const finish = [2200, 3300, 4500, 1750, 3750].slice(0, count);
@@ -1114,7 +1116,7 @@ function renderLaneCardHtml(lane, race, scale, expanded) {
   const [first, retry] = testAttempts(lane);
   return `
     <article class="${classes}" data-lane-id="${id}">
-      <button class="compare-row${running ? " in-progress" : isFail ? " is-failed" : ""}" type="button" data-action="select-patch" data-lane-id="${id}"
+      <button class="${B3UI.cn("compare-row", running ? "in-progress" : isFail && "is-failed")}" type="button" data-action="select-patch" data-lane-id="${id}"
               aria-controls="diff-section" aria-pressed="false" ${hasPatch ? "" : "disabled"}>
         <span class="lane-label"><span class="lane-num">0${lane.lane_index + 1}</span>${escapeHtml(lane.strategy_label)}</span>
         <span class="attempts">
@@ -1588,7 +1590,7 @@ async function launchRace(event) {
 
   const title = els.inputTitle.value.trim();
   const language = els.selectLanguage.value;
-  const fork_count = Number(els.inputForkCount.value);
+  const fork_count = state.forkCount;
   const source_code = els.inputSource.value;
   const test_code = els.inputTest.value;
 
@@ -1930,7 +1932,7 @@ function renderHistoryTable(races) {
 
   els.racesTbody.innerHTML = races
     .map((r) => {
-      const selected = state.currentRace?.id === r.id ? "is-selected" : "";
+      const selected = B3UI.cn(state.currentRace?.id === r.id && "is-selected");
       const winnerLabel = r.winner_strategy
         ? `${r.winner_strategy} (${formatMs(r.winner_total_ms)})`
         : r.status === "failed"
@@ -2012,6 +2014,14 @@ function clearCurrentRaceView() {
 }
 
 async function deleteRaceById(raceId) {
+  const confirmed = await B3UI.confirm({
+    title: "Delete this race?",
+    description: "Its results and patches will be permanently removed from history.",
+    confirmLabel: "Delete race",
+    cancelLabel: "Cancel",
+    destructive: true,
+  });
+  if (!confirmed) return;
   try {
     const res = await fetch(`./api/races/${encodeURIComponent(raceId)}`, { method: "DELETE" });
     if (!res.ok) {
@@ -2124,7 +2134,7 @@ function bindEvents() {
 
   for (const editor of [els.inputSource, els.inputTest]) {
     editor.addEventListener("keydown", (e) => {
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         const start = editor.selectionStart;
         const end = editor.selectionEnd;
@@ -2243,6 +2253,7 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.target.closest('[role="combobox"], [role="listbox"], [role="alertdialog"]')) return;
     if (e.key === "Escape") {
       closeMenus();
       return;
@@ -2265,8 +2276,7 @@ function bindEvents() {
       !e.ctrlKey &&
       !e.altKey &&
       tag !== "INPUT" &&
-      tag !== "TEXTAREA" &&
-      tag !== "SELECT"
+      tag !== "TEXTAREA"
     ) {
       document.getElementById("history-section")?.scrollIntoView({ behavior: "smooth" });
     }

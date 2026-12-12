@@ -18,6 +18,7 @@
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./b3iq-ui.css" />
     <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="/b3iq-controls.css" />
   </head>
   <body>
     <a class="skip-link" href="#pit-wall">Skip to racing lanes</a>
@@ -120,7 +121,6 @@
             <p id="preset-description" class="preset-description"></p>
 
             <div class="deck-launch-group">
-              <input id="input-fork-count" name="fork_count" type="hidden" value="5" />
               <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Number of strategies">
                 <button type="button" data-fork-count="2" aria-pressed="false">2</button>
                 <button type="button" data-fork-count="3" aria-pressed="false">3</button>
@@ -143,15 +143,15 @@
             <div class="editor-meta-row">
               <div class="control-group">
                 <label class="b3-label" for="input-title">Challenge title</label>
-                <input id="input-title" name="title" type="text" class="b3-sunken b3-input control-input" maxlength="120" required autocomplete="off" />
+                <b3-input id="input-title" name="title" type="text" class="control-input" maxlength="120" required autocomplete="off"></b3-input>
               </div>
 
               <div class="control-group">
                 <label class="b3-label" for="select-language">Runtime</label>
-                <select id="select-language" name="language" class="b3-sunken b3-select control-input">
+                <b3-select type="button" id="select-language" name="language" class="control-input">
                   <option value="python">Python 3.12 (unittest)</option>
                   <option value="javascript">Node 24 (node:test)</option>
-                </select>
+                </b3-select>
               </div>
             </div>
 
@@ -161,7 +161,7 @@
                   <span class="mono-filename" id="source-filename-label">solution.py</span>
                   <span class="mono-subtle tabular-nums" id="source-lines-label">0 lines</span>
                 </div>
-                <textarea
+                <b3-textarea
                   id="input-source"
                   name="source_code"
                   class="code-editor"
@@ -170,7 +170,7 @@
                   autocomplete="off"
                   aria-label="Buggy source code"
                   rows="12"
-                ></textarea>
+                ></b3-textarea>
               </div>
 
               <div class="editor-pane b3-sunken">
@@ -178,7 +178,7 @@
                   <span class="mono-filename" id="test-filename-label">test_solution.py</span>
                   <span class="mono-subtle tabular-nums" id="test-lines-label">0 lines</span>
                 </div>
-                <textarea
+                <b3-textarea
                   id="input-test"
                   name="test_code"
                   class="code-editor"
@@ -187,7 +187,7 @@
                   autocomplete="off"
                   aria-label="Unit test suite"
                   rows="12"
-                ></textarea>
+                ></b3-textarea>
               </div>
             </div>
           </div>
@@ -430,6 +430,7 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+    <script src="/b3iq-controls.js"></script>
     <script src="/b3iq-activity.js"></script>
   <script type="module" src="./app.js"></script>
   </body>
