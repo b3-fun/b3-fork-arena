@@ -906,6 +906,8 @@ export class ForkArenaEngine {
 
     const contract = managed ? [
       findPresetById(race.preset_id)?.bug_summary,
+      race.preset_id === "mini-sql-3vl" &&
+        "Use a token cursor with recursive descent for expressions. Consume both operands even when a boolean result is known. Keep UNKNOWN distinct from false. Sort nulls last in either direction and preserve equal-key order. Declare each helper exactly once.",
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
         : "Keep the public Python API and signatures. Use concise standard-library code.",

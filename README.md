@@ -29,7 +29,7 @@
 2. For your own Python or JavaScript regression, select **Strategies** and **Edit code**. Compare two, three or five approaches using one model. Each strategy can retry once.
 3. Start the race. The timer records the first passing fix before its test VM is released. A partial race means a lane timed out or returned no result. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 
-Each managed lane starts with a built-in challenge and recognized goals. A failing check can trigger one repair with the current candidate, unchanged suite and bounded excerpts from both test output streams if at least 20 seconds remain in the 130-second lane budget. Each turn has its own conversation. Passing lanes and setup failures stop immediately. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
+Each managed lane starts with the same built-in challenge and recognized goals. An agent that reports two failed tools gets one in-session reminder to reply in chat. The reminder contains no user text, logs or proposed solution. On drivers that support it, Claude Code also gets `tools: []` to omit its built-in tools. The lane keeps read-only permissions even on older drivers. A failing check can trigger one repair with the current candidate, unchanged suite and bounded excerpts from both test output streams if at least 20 seconds remain in the 130-second lane budget. Each turn has its own conversation. Passing lanes and setup failures stop immediately. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
 
 ## Run locally
 

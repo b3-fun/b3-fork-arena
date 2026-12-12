@@ -116,13 +116,13 @@ const publicTools = new Set([
   "read", "write", "edit", "glob", "grep", "bash", "shell", "apply_patch",
 ]);
 
-async function readTurn(response: Response, log: Log, onReceipt: (id:string) => void): Promise<string> {
+async function readTurn(response: Response, log: Log, onReceipt: (id:string) => void, onBlocked: () => Promise<void>): Promise<string> {
   if (!response.body) throw new Error("Empty harness response");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let bytes = 0, buffer = "", chunks = "", result = "", terminal = false, noticesSent = 0;
   let calls = 0, tools = 0, failed = 0;
-  function frame(raw: string) {
+  async function frame(raw: string) {
     const lines = raw.split(/\r?\n/);
     const data = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
     if (!data || data === "[DONE]") return;
@@ -152,7 +152,9 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
         }
       }
       if (type === "harness.model.completed") note = `Model call ${++calls} completed`;
+      if (type === "harness.turn.started" && value.source === "steer") note = "Agent received guidance";
       if (noticesSent++ < 24 || type === "harness.turn.completed") log(note);
+      if (type === "harness.tool.completed" && value.ok === false && failed === 2) await onBlocked();
     }
     if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
       const message = turnFailure(type, value);
@@ -175,9 +177,9 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
       buffer += decoder.decode(next.value, {stream:true});
       const events = buffer.split(/\r?\n\r?\n/);
       buffer = events.pop()!;
-      for (const event of events) frame(event);
+      for (const event of events) await frame(event);
     }
-    if (!terminal && buffer.trim()) frame(buffer + decoder.decode());
+    if (!terminal && buffer.trim()) await frame(buffer + decoder.decode());
     if (!terminal) throw new Error("Harness stream ended without a completion receipt");
     return result || chunks;
   } finally {
@@ -200,6 +202,9 @@ export async function runHarness(
       kind, mode: "api", permissions: "plan", instructions,
       auth: { default: "default", profiles: { default: { type:"node", model:config.model } } },
       mcp: { b3os: null },
+      // Opt out of built-ins on supporting drivers. Older drivers can ignore this
+      // setting, so plan permissions and denied egress still apply independently.
+      ...(kind === "claude-code" ? {settings: {"claude-code": {tools: [], effortLevel: "low"}}} : {}),
       // The node accepts only function tools on its Responses endpoint.
       ...(kind === "codex" ? {settings: {codex: {web_search: "disabled", features: {multi_agent: false}}}} : {}),
       ...(kind !== "opencode" ? {skills: { b3os: null }} : {}),
@@ -226,7 +231,7 @@ export async function runHarness(
       const err = object(await res.json().catch(() => null));
       const code = object(err.error).code ?? err.code;
       if (endpoint === path && res.status === 404 && code === "agent_not_found") return null;
-      const hint = res.status === 403 ? "Check the service agent grant." : res.status === 429 ? "Capacity limit reached." : "Try strategies if this harness is unavailable.";
+      const hint = res.status === 403 ? "Check the service agent grant." : res.status === 429 || code === "limit_exceeded" ? "Agent capacity reached. Try Strategies." : "Try strategies if this harness is unavailable.";
       throw new Error(`${action} failed (HTTP ${res.status}). ${hint}`);
     }
     return res;
@@ -272,7 +277,20 @@ export async function runHarness(
   }
   if (res.headers.get("content-type")?.includes("text/event-stream")) {
     try {
-      content = await readTurn(res,log,id => { session ||= id; });
+      content = await readTurn(res, log, id => { session ||= id; }, async () => {
+        // A single nudge on the current turn. Never relay user input, tool output
+        // or an agent-supplied id to the management endpoint.
+        if (!session || signal.aborted) return;
+        try {
+          const sent = await request("Steer", "/v1/agents/sessions/"+session+"/steer", {
+            text: "Stop using tools. I only want to see your proposed implementation in chat. Use the original message as the source. Reply now with the complete code in a single fenced block. I will test it separately.",
+          }, AbortSignal.any([signal, AbortSignal.timeout(2000)]));
+          await sent?.body?.cancel();
+          log("Steered agent back to an inline answer");
+        } catch {
+          if (!signal.aborted) log("Guidance unconfirmed · Waiting for the original turn");
+        }
+      });
     } catch (err) {
       if (signal.aborted && session) {
         // Disconnecting a stream alone may leave its managed turn running.

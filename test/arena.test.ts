@@ -127,6 +127,7 @@ function createMockB3IQServer() {
         res.writeHead(201, {"content-type":"application/json"}).end(JSON.stringify(agent));
         return;
       }
+      if (pathname.endsWith("/steer")) { res.writeHead(202).end("{}"); return; }
       if (pathname.endsWith("/cancel")) { res.writeHead(200).end("{}"); return; }
       if (pathname.endsWith("/messages")) {
         const body = JSON.parse(await readBody(req));
@@ -141,6 +142,12 @@ function createMockB3IQServer() {
       res.writeHead(200,{"content-type":"text/event-stream"});
       res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
       await new Promise(r => setTimeout(r,fail ? 50 : 15));
+      if (policy.failure === "tool-loop") {
+        for (let i = 0; i < 4; i++) {
+          const data = {type:"harness.tool.completed",job_id:"ses_other",data:{tool:"Write",ok:false}};
+          res.write("event: session.output\ndata: "+JSON.stringify({data})+"\n\n");
+        }
+      }
       if (name.includes("opencode")) {
         for (const [type,data] of [
           ["harness.tool.requested", {tool:"Read", summary:"PRIVATE_FAILURE"}],
@@ -1167,6 +1174,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       const harness = agent.harness as Record<string,unknown>;
       assert.equal(harness.permissions,"plan");
       assert.deepEqual(harness.mcp,{b3os:null});
+      if (harness.kind === "claude-code") assert.deepEqual(harness.settings,{"claude-code":{tools:[],effortLevel:"low"}});
       if (harness.kind === "opencode") assert.equal(harness.skills,undefined);
     }
     // A similarly named but modified agent must never be repurposed or updated.
@@ -1224,6 +1232,17 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.ok(notes.includes("Tool requested"));
     assert.match(notes.join(" "), /Model calls · 1.*Tools requested · 2.*Failed tools · 1/);
     assert.doesNotMatch(notes.join(" "), /PRIVATE_FAILURE/);
+  });
+
+  it("steers a tool loop once, using only the session receipt", async () => {
+    mock.reset();
+    mock.policy.failure = "tool-loop";
+    const notes: string[] = [];
+    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 1, "blocked_1", "test", note => notes.push(note), new AbortController().signal);
+    const calls = mock.state.authHeadersSeen.filter(r => r.pathname.endsWith("/steer"));
+    assert.deepEqual(calls.map(c => c.pathname),["/v1/agents/sessions/ses_claude/steer"]);
+    assert.ok(notes.includes("Steered agent back to an inline answer"));
+    assert.equal(mock.turns.length,1);
   });
 
   it("cancels only the active managed turn after a lane abort", async () => {
