@@ -1,6 +1,6 @@
-<p align="center">
-  <img src="./assets/hero-banner.png" alt="Fork Arena on B3IQ" width="880" />
-</p>
+# Fork Arena
+
+**Which fix passes the same tests first?** Race up to five strategies on one bug. See which passed immediately, which needed a retry and which failed. Select a lane to inspect its patch and test output.
 
 <p align="center">
   <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
@@ -20,80 +20,48 @@
 </p>
 
 <p align="center">
-  <a href="https://fork-arena.b3iq.app"><b>Live App</b></a> &middot;
-  <a href="#live-walkthrough">Demo</a> &middot;
-  <a href="#architecture">Architecture</a> &middot;
-  <a href="#b3iq-vs-diy-stack">B3IQ vs. DIY</a> &middot;
-  <a href="#quickstart">Quickstart</a> &middot;
-  <a href="https://b3iq.org/platform/templates">All Templates</a>
+  <img src="./assets/preview.png" alt="Fork Arena's simulated five-lane example showing a winner, a retry and a failed fix" width="1040" />
 </p>
 
-Boots one warm Firecracker microVM in 7–30 ms, forks it via copy-on-write across five competing repair strategies, and runs your real unit test suite inside isolated `egress: deny` sandboxes. The first verified `exit 0` diff streams straight to the browser.
+## Compare fixes
 
-<p align="center">
-  <img src="./assets/preview.png" alt="Fork Arena live on B3IQ — 5-lane Firecracker copy-on-write code repair" width="880" />
-</p>
+1. Pick a challenge such as **Token Bucket** or **Mini SQL**. **Edit code** opens the source and tests together.
+2. Choose **2**, **3** or **5 lanes** and start the race. **View shared tests** shows the suite every lane receives. The first passing solution wins. A failing lane can try once more.
+3. Select a strategy for its diff, **Checks** for test results or **Log** for the execution record. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 
-## Live Walkthrough
+The opening animation is a local example. **Replay example** creates no race or history entry. Use **New race** to return to it after viewing a saved run.
 
-<p align="center">
-  <img src="./assets/demo.gif" alt="Fork Arena animated walkthrough on fork-arena.b3iq.app" width="880" />
-</p>
+## Run locally
 
-<p align="center"><em>Launching a 5-lane Firecracker copy-on-write race and streaming the first passing diff on fork-arena.b3iq.app.</em></p>
-
-## Architecture
-
-<p align="center">
-  <img src="./assets/architecture.png" alt="Fork Arena B3IQ architecture" width="880" />
-</p>
-
-<p align="center"><em>Seeds the repo once, forks RAM and disk five ways via POST /v1/sandboxes/{id}/fork, and tears down every VM in finally.</em></p>
-
-## B3IQ vs. DIY Stack
-
-<p align="center">
-  <img src="./assets/stack-comparison.png" alt="B3IQ vs. DIY Stack — Fork Arena" width="880" />
-</p>
-
-<p align="center"><em>Right-sized 512 MiB B3IQ service with Qwen 3.5 9B FP8 token parity (Dec 2026 list prices; solo hobby free tiers differ). Methodology and raw JSON in <a href="https://github.com/b3-fun/b3-platform-benchmarks">b3-fun/b3-platform-benchmarks</a>.</em></p>
-
-<details>
-<summary><strong>View full 3-tier cost breakdown (Solo / Team / Scale)</strong></summary>
-
-<br/>
-
-| Stack | Vendors | External Keys | Solo (100/mo) | Team (1,000/mo · 4 devs) | Scale (10,000/mo · 5 devs) |
-| :--- | :---: | :---: | ---: | ---: | ---: |
-| **B3IQ Platform** (`512 MiB` · `b3iq.yaml`) | **1** | **0** | `$5.93` | **`$9.18`** | `$41.76` |
-| **Vercel + Turso + OpenRouter** | 3 | 2 | `$0.25` | `$111.50` | `$154.00` |
-| **Railway + E2B + OpenRouter** | 3 | 2 | `$5.25` | `$174.72` | `$217.20` |
-
-</details>
-
-## Quickstart
+From the repository root with Node.js 24 or newer, run
 
 ```bash
-# Deploy directly from GitHub on B3IQ (zero secrets required)
-npx b3iq deploy https://github.com/b3-fun/b3-fork-arena
-
-# Local tests & offline demo
-npm install && npm test
-DEMO_MODE=1 npm start   # http://localhost:8000
+npm ci
+npm test
+HOST=127.0.0.1 DATA_DIR=./data/demo npm run demo
 ```
 
-<details>
-<summary><strong>Built-in benchmarks, API & CI evals</strong></summary>
+Open [localhost:8000](http://127.0.0.1:8000). **Simulate** generates sample patches, timings and test outcomes. Demo mode does not execute the patches.
 
-<br/>
+## Run live
 
-- **5 built-in suites:** Token Bucket Race Condition (PY), Cron Expression Next-Tick (PY), Weighted Job Scheduler (PY), Mini SQL Engine (JS), Async DAG Scheduler (JS), plus custom Python/JS paste.
-- **Endpoints:** `GET /healthz`, `GET /api/presets`, `POST /api/races`, `GET /api/races/:id/stream` (SSE), `POST /api/eval`.
-- **Concurrency safety:** Automatically adapts fork fan-out to org concurrency limits and cleans up all child VMs with zero leaks.
-- **CI evals:** `b3iq.yaml` wires `evals/cases.jsonl` to `POST /api/eval` for PR regression checks.
+Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference and sandbox access. The service seeds a base microVM with the source and tests, then requests copy-on-write forks for the competing strategies. `B3IQ_MODEL` defaults to `b3os/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
 
-</details>
+Check the execution mode before comparing times. Sandbox availability can cause lanes to run in waves, in separately created VMs or sequentially in a shared VM. Waiting can affect results. History can include simulated runs and multiple execution modes.
+
+Live races consume credits. The default public service shares race history, code, patches and logs in SQLite on `/data`. Restrict access and use non-sensitive inputs.
+
+For a local live run, unset `DEMO_MODE`, configure `B3IQ_API_URL` and supply `B3IQ_API_KEY` as a secret if your gateway requires it. Use `HOST=127.0.0.1 DATA_DIR=./data/live npm start` to keep live history separate.
+
+## Bring a test suite
+
+| Language | Source | Test command |
+| --- | --- | --- |
+| Python | `solution.py` | `python3 -m unittest -v test_solution.py` |
+| JavaScript | `solution.mjs` | `node --test test_solution.mjs` |
+
+Fetch the built-in challenges and strategies with `GET /api/presets` and `GET /api/strategies`. Start a run with `POST /api/races` and follow `GET /api/races/:id/stream`.
 
 ---
 
-Apache-2.0 · Built on [B3IQ](https://b3iq.org) · [Browse all templates](https://b3iq.org/platform/templates)
+[Apache 2.0](./LICENSE) · [B3IQ](https://b3iq.org) · [Browse templates](https://b3iq.org/platform/templates)

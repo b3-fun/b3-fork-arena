@@ -109,7 +109,7 @@ const els = {
   btnHistoryTiming: document.getElementById("btn-history-timing"),
 
   diffSection: document.getElementById("diff-section"),
-  diffLaneTabs: document.getElementById("diff-lane-tabs"),
+  raceSummary: document.getElementById("race-summary"),
   diffMetaStrip: document.getElementById("diff-meta-strip"),
   diffViewport: document.getElementById("diff-viewport"),
   btnCopyPatch: document.getElementById("btn-copy-patch"),
@@ -237,21 +237,9 @@ function resolveSandboxCounts(race) {
   for (const lane of race?.lanes || []) {
     if (lane.sandbox_id) observed.add(lane.sandbox_id);
   }
-  const minCompletedTotal =
-    race?.status === "completed" &&
-    race?.fork_mode !== "sequential_reuse" &&
-    Array.isArray(race.lanes) &&
-    race.lanes.length > 0
-      ? 1 + race.lanes.length
-      : 0;
-  const rawTotal = Number(race?.sandboxes_total || 0);
-  const rawCleaned = Number(race?.sandboxes_cleaned || 0);
-  const total = Math.max(rawTotal, observed.size, minCompletedTotal);
-  const isTerminal = race?.status === "completed" || race?.status === "failed";
-  const cleaned =
-    isTerminal && (rawTotal === 0 || rawCleaned >= rawTotal)
-      ? Math.max(rawCleaned, total)
-      : Math.min(rawCleaned, total);
+  // Observed IDs establish a minimum. A completed race alone cannot prove cleanup.
+  const total = Math.max(Number(race?.sandboxes_total || 0), observed.size);
+  const cleaned = Math.min(Number(race?.sandboxes_cleaned || 0), total);
   return { total, cleaned };
 }
 
@@ -271,6 +259,11 @@ function syncRuntimePill() {
     return;
   }
   const race = state.currentRace;
+  if (race ? simulated(race) : state.demoMode) {
+    els.runtimePill.dataset.tone = "warning";
+    els.runtimeLabel.textContent = "Simulation";
+    return;
+  }
   if (isRaceActive(race)) {
     els.runtimePill.dataset.tone = "brand";
     els.runtimeLabel.textContent = "Racing…";
@@ -279,11 +272,6 @@ function syncRuntimePill() {
   if (race && (race.status === "failed" || race.status === "error")) {
     els.runtimePill.dataset.tone = "error";
     els.runtimeLabel.textContent = "Race failed";
-    return;
-  }
-  if (state.demoMode) {
-    els.runtimePill.dataset.tone = "warning";
-    els.runtimeLabel.textContent = "Demo mode";
     return;
   }
   els.runtimePill.dataset.tone = "live";
@@ -299,7 +287,7 @@ function syncLaunchControls() {
   } else if (isRaceActive(state.currentRace)) {
     els.btnLaunchLabel.textContent = "Racing…";
   } else {
-    els.btnLaunchLabel.textContent = `Race ${count} VMs`;
+    els.btnLaunchLabel.textContent = state.demoMode ? `Simulate ${count} lanes` : `Race ${count} strategies`;
   }
   if (els.btnNewRace) {
     els.btnNewRace.hidden = !state.currentRace || isRaceActive(state.currentRace);
@@ -353,6 +341,7 @@ async function fetchHealth() {
       return;
     }
     state.demoMode = Boolean(data.demo_mode);
+    syncLaunchControls();
     state.activeVms = Number(data.active_vms ?? 0);
 
     if (res.ok && data.ok) {
@@ -494,52 +483,168 @@ function setEditorsCollapsed(collapsed) {
 }
 
 // ---------------- Racing Lanes Rendering ----------------
-function renderIdleLanes() {
+// A shared, rounded time scale keeps failed and successful runs comparable.
+function raceScale(lanes) {
+  const peak = Math.max(1, ...lanes.map(lane => lane.total_ms ?? 0));
+  const unit = 10 ** Math.floor(Math.log10(peak / 4));
+  return Math.ceil(peak / (4 * unit)) * 4 * unit;
+}
+
+function simulated(race) {
+  return Boolean(race.demo_mode || race.fork_mode === "demo");
+}
+
+function executionLabel(race) {
+  if (simulated(race)) return "Times and test results are simulated. Patches were not executed.";
+  if (race.fork_mode === "parallel_create") return "Fallback · Separate VMs created in parallel";
+  if (race.fork_mode === "sequential_reuse") return "Fallback · Tests ran sequentially in one VM. Times include waiting.";
+  if (race.fork_mode === "fork" && race.fork_fallback_reason) return "Fallback · Copy-on-write forks in waves. Times include waiting.";
+  return race.fork_mode === "fork" ? "Copy-on-write forks" : "Setup pending";
+}
+
+// The runner records each unsuccessful first attempt as a retry entry. Its exit
+// code may remain on the lane if the next attempt fails before reaching tests.
+function testAttempts(lane) {
+  const retry = lane.logs?.find(entry => entry.stream === "retry");
+  const second = lane.attempt > 1 || Boolean(retry);
+  const first = !retry ? "Unknown" : /timed out/i.test(retry.text) ? "Timeout" : "Fail";
+  let result = "Pending";
+  if (lane.status === "passed") result = "Pass";
+  else if (lane.status === "failed" || lane.status === "error") {
+    if (/timed out/i.test(lane.error_message || "")) result = "Timeout";
+    else if (/^Tests exited with code/i.test(lane.error_message || "")) result = "Fail";
+    else result = "No result";
+  }
+  return second ? [first, result] : [result, null];
+}
+
+function attemptCell(result, label) {
+  const value = result || "No retry";
+  const symbol = result === "Pass" ? ICON_PASS_12 : result === "Fail" ? ICON_FAIL_12 :
+    result === "Timeout" ? "T" : result === "No result" || result === "Unknown" ? "?" : "–";
+  const tone = result === "Pass" ? "pass" : result === "Fail" ? "fail" : "other";
+  return `<span class="attempt" role="img" data-result="${tone}" title="${label} · ${value}" aria-label="${label} · ${value}">${symbol}</span>`;
+}
+
+function testSummary(race) {
+  let first = 0, retried = 0, failed = 0, unknown = 0;
+  for (const lane of race.lanes) {
+    const [a, b] = testAttempts(lane);
+    if (a === "Pass") first++;
+    else if (b === "Pass") retried++;
+    else if ((b || a) === "Fail") failed++;
+    else if (["No result", "Timeout"].includes(b || a)) unknown++;
+  }
+  return [
+    first && `${first} passed first try`,
+    retried && `${retried} passed on retry`,
+    failed && `${failed} failed`,
+    unknown && `${unknown} without a result`,
+  ].filter(Boolean).join(" · ") || "Waiting for test results";
+}
+
+function renderSuite(race) {
+  const box = document.getElementById("suite-evidence");
+  const source = document.getElementById("suite-source");
+  const button = document.getElementById("btn-suite");
+  box.hidden = false;
+  if (box.dataset.race !== race.id) {
+    source.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    button.textContent = "View shared tests";
+    box.dataset.race = race.id;
+  }
+  if (source.textContent !== race.test_code) source.textContent = race.test_code || "";
+  button.disabled = !race.test_code;
+  document.getElementById("suite-outcome").textContent = testSummary(race);
+}
+
+function comparisonAxis(scale) {
+  const ticks = Array.from({ length: 5 }, (_, n) =>
+    `<span>${n ? formatMs(scale * n / 4) : "0"}</span>`
+  ).join("");
+  return `<div class="comparison-axis" aria-hidden="true">
+    <span>Strategy</span><span class="attempts"><span>First</span><span>Retry</span></span><div>${ticks}</div><span>Time</span><span>Result</span>
+  </div>`;
+}
+
+// A local illustration only. It never creates a race, a history row, or an export.
+let previewFrame = 0;
+function renderIdleLanes(replay = false) {
+  cancelAnimationFrame(previewFrame);
+  els.raceSummary.hidden = true;
+  document.getElementById("suite-evidence").hidden = true;
+  document.querySelector(".pit-toolbar").hidden = true;
+  document.getElementById("race-preview").hidden = false;
   const count = Number(els.inputForkCount.value) || 5;
   const strategies = state.strategies.slice(0, count);
-  els.laneGrid.style.setProperty("--lanes", String(count));
-  els.laneGrid.innerHTML = strategies
-    .map(
-      (s, i) => `
-      <article class="lane-col">
-        <div class="lane-head">
-          <div class="lane-head-top">
-            <span class="lane-num tabular-nums">Lane 0${i + 1}</span>
-            <span class="b3-pill" data-tone="quiet">Standby</span>
-          </div>
-          <div class="lane-title" title="${escapeHtml(s.label)}">${escapeHtml(s.label)}</div>
-          <div class="lane-metric-line tabular-nums">
-            <span>--</span>
-            <span class="lane-dot-sep" aria-hidden="true">·</span>
-            <span>Awaiting race</span>
-          </div>
-        </div>
-        <div class="lane-terminal">
-          <div class="term-raw-list">
-            <span class="term-line term-system">${escapeHtml(s.summary)}</span>
-          </div>
-        </div>
-        <div class="lane-footer">
-          <span class="mono-subtle">Ready</span>
-          <div class="lane-actions">
-            <button type="button" class="b3-btn b3-btn-raised" data-size="xs" disabled>${ICON_DIFF_12}<span>Diff</span></button>
-          </div>
-        </div>
-      </article>
-    `,
-    )
-    .join("");
+  els.pitRaceTitle.textContent = "Example · Simulated times and results";
+  const finish = [2200, 3300, 4500, 1750, 3750].slice(0, count);
+  els.laneGrid.innerHTML = `<div class="preview">
+    <div class="preview-lede"><strong>${count} strategies. One test suite.</strong>
+      <span>The first fix to pass wins.</span>
+    </div>
+    ${comparisonAxis(4800)}
+    ${strategies.map((s, i) => `
+      <div class="lane-col">
+        <button class="compare-row" type="button" aria-expanded="false" aria-controls="preview-${i}">
+          <span class="lane-label"><span class="lane-num">0${i+1}</span>${escapeHtml(s.label)}</span>
+          <span class="attempts"></span>
+          <span class="track" aria-hidden="true"><span></span></span>
+          <span class="time"></span>
+          <span class="preview-state"></span>
+        </button>
+        <div id="preview-${i}" class="preview-detail" hidden>${escapeHtml(s.summary)}</div>
+      </div>`).join("")}
+  </div>`;
+  const rows = Array.from(els.laneGrid.querySelectorAll(".compare-row"), btn => {
+    btn.addEventListener("click", () => {
+      const info = btn.nextElementSibling;
+      info.hidden = !info.hidden;
+      btn.setAttribute("aria-expanded", String(!info.hidden));
+    });
+    return { btn, progress: btn.querySelector(".track span"), time: btn.querySelector(".time"),
+      attempts: btn.querySelector(".attempts"), state: btn.querySelector(".preview-state") };
+  });
+  const start = performance.now();
+  const staticView = !replay && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function step(now) {
+    const elapsed = staticView ? 4800 : now - start;
+    rows.forEach((row, i) => {
+      const ms = Math.min(finish[i], elapsed);
+      const done = ms >= finish[i];
+      const retry = i === 2 && ms >= 1950;
+      const winner = done && ms === Math.min(...finish);
+      const failed = done && i === 4;
+      const status = done ? (failed ? "Failed" : winner ? "Winner" : "Passed")
+        : (retry ? "Retrying" : ms >= finish[i] * 0.6 ? "Testing" : "Writing");
+      row.progress.style.width = `${ms / 48}%`;
+      row.time.textContent = formatMs(ms);
+      if (row.state.dataset.phase === status) return;
+      row.state.dataset.phase = status;
+      row.btn.classList.toggle("is-winner", winner);
+      row.btn.classList.toggle("in-progress", !done);
+      row.btn.classList.toggle("is-failed", failed);
+      row.state.innerHTML = `<span class="b3-pill" data-tone="${winner ? "brand" : failed ? "error" : "quiet"}">${status}</span>`;
+      const test = done ? (failed ? "Fail" : "Pass") : "Pending";
+      row.attempts.innerHTML = attemptCell(retry ? "Fail" : test, "First") + attemptCell(retry ? test : null, "Retry");
+    });
+    if (elapsed < Math.max(...finish)) previewFrame = requestAnimationFrame(step);
+  }
+  step(start);
 }
 
 function renderLanePill(lane) {
   if (lane.status === "passed") {
     if (lane.is_winner) {
-      return `<span class="b3-pill tabular-nums" data-tone="brand">${ICON_CHECK_12}<span>P1 · ${escapeHtml(formatMs(lane.total_ms))}</span></span>`;
+      return `<span class="b3-pill tabular-nums" data-tone="brand">${ICON_CHECK_12}<span>Winner</span></span>`;
     }
-    return `<span class="b3-pill" data-tone="success">${ICON_CHECK_12}<span>Passed</span></span>`;
+    return `<span class="b3-pill" data-tone="quiet">${ICON_CHECK_12}<span>Passed</span></span>`;
   }
-  if (lane.status === "failed") {
-    return `<span class="b3-pill" data-tone="error">${ICON_ALERT_12}<span>Failed</span></span>`;
+  if (lane.status === "failed" || lane.status === "error") {
+    const [first, retry] = testAttempts(lane);
+    const label = (retry || first) === "Fail" ? "Failed" : retry || first;
+    return `<span class="b3-pill" data-tone="error">${ICON_ALERT_12}<span>${label}</span></span>`;
   }
   if (lane.status === "retrying") {
     return `<span class="b3-pill" data-tone="warning"><span class="b3-live-dot is-warn" aria-hidden="true"></span><span>Retry ${lane.attempt}/${lane.max_attempts}</span></span>`;
@@ -713,6 +818,13 @@ function formatConciseLaneError(lane, race) {
 }
 
 function buildCompactTerminalHtml(lane, race = state.currentRace) {
+  if (simulated(race)) {
+    const [first, retry] = testAttempts(lane);
+    return `<div class="term-raw-list">
+      <span class="term-line term-system">Simulated test results</span>
+      <span class="term-line">First attempt · ${first}${retry ? `  /  Retry · ${retry}` : ""}</span>
+    </div>`;
+  }
   const { activeLines } = coalesceLaneBlocks(lane);
   const parsed = parseLaneTestResults(lane, activeLines);
   const laneFailed = lane.status === "failed" || lane.status === "error";
@@ -821,10 +933,14 @@ function formatFallbackBadgeLabel(race) {
 }
 
 function renderRace(race) {
+  cancelAnimationFrame(previewFrame);
+  document.querySelector(".pit-toolbar").hidden = false;
+  document.getElementById("race-preview").hidden = true;
   const savedScrolls = captureTerminalScrollPositions();
   state.currentRace = race;
-  els.laneGrid.style.setProperty("--lanes", String(race.fork_count));
+  els.raceSummary.hidden = false;
   els.pitRaceTitle.textContent = race.title || "";
+  renderSuite(race);
 
   const isRunning = isRaceActive(race);
   const passedCount = race.lanes.filter((l) => l.status === "passed").length;
@@ -832,16 +948,19 @@ function renderRace(race) {
 
   // 1. Base boot
   els.kpiBootMs.innerHTML = formatKpiMsHtml(race.boot_ms);
-  els.kpiSeedSub.textContent = "Egress-deny microVM";
+  els.kpiSeedSub.textContent = simulated(race) ? "Simulated boot" : "Egress-deny microVM";
 
   // 2. N× fork
-  els.kpiForkHeading.textContent = `${race.fork_count}× fork`;
+  els.kpiForkHeading.textContent = race.fork_mode === "fork" && !race.fork_fallback_reason
+    ? `${race.fork_count}× fork` : "Lane setup";
   els.kpiForkMs.innerHTML = formatKpiMsHtml(race.fork_ms, { decimalsUnder100: true });
-  if (race.fork_mode === "sequential_reuse") {
+  if (race.fork_mode === "pending" && !simulated(race)) {
+    els.kpiForkSub.textContent = "Awaiting setup";
+  } else if (race.fork_mode === "sequential_reuse") {
     els.kpiForkSub.textContent = "Sequential in base VM";
   } else if (race.fork_mode === "parallel_create") {
     els.kpiForkSub.textContent = "Parallel sandbox create";
-  } else if (race.fork_mode === "demo") {
+  } else if (simulated(race)) {
     els.kpiForkSub.textContent = "Simulated COW clone";
   } else if (race.fork_fallback_reason) {
     els.kpiForkSub.textContent = "Rolling COW waves";
@@ -852,7 +971,7 @@ function renderRace(race) {
   // 3. Winner
   if (race.winner_strategy) {
     els.kpiWinnerName.textContent = race.winner_strategy;
-    els.kpiWinnerSub.textContent = `Solved in ${formatMs(race.winner_total_ms)}`;
+    els.kpiWinnerSub.textContent = `First pass · ${formatMs(race.winner_total_ms)}`;
   } else if (isRunning) {
     els.kpiWinnerName.textContent = "Racing…";
     els.kpiWinnerSub.textContent = "First passing lane wins";
@@ -863,15 +982,17 @@ function renderRace(race) {
 
   // 4. Pass rate
   els.kpiPassRate.textContent = `${passedCount} / ${race.fork_count}`;
-  if (isRunning) {
-    const liveVms = state.activeVms || sandboxCounts.total || race.fork_count;
-    els.kpiCleanupSub.textContent = `${liveVms} active microVM${liveVms === 1 ? "" : "s"}`;
+  if (simulated(race)) {
+    els.kpiCleanupSub.textContent = "Simulated results";
+  } else if (isRunning) {
+    const liveVms = state.activeVms;
+    els.kpiCleanupSub.textContent = liveVms ? `${liveVms} active microVM${liveVms === 1 ? "" : "s"}` : "Waiting for results";
   } else if (sandboxCounts.total > 0) {
     const orphans = Math.max(0, sandboxCounts.total - sandboxCounts.cleaned);
     els.kpiCleanupSub.textContent =
       orphans === 0 ? "All sandboxes cleaned" : `${sandboxCounts.cleaned}/${sandboxCounts.total} sandboxes cleaned`;
   } else {
-    els.kpiCleanupSub.textContent = "All sandboxes cleaned";
+    els.kpiCleanupSub.textContent = "No cleanup data";
   }
 
   // Telemetry dialog trigger availability (in Export menu + Leaderboard header)
@@ -894,13 +1015,16 @@ function renderRace(race) {
       race.status === "booting"
         ? "Booting base VM…"
         : race.status === "forking"
-          ? `Forking ${race.fork_count} VMs…`
-          : `Racing ${race.fork_count} VMs…`;
+          ? `Preparing ${race.fork_count} lanes…`
+          : `Testing ${race.fork_count} strategies…`;
     els.raceStatusBanner.dataset.tone = "brand";
     els.raceStatusBanner.innerHTML = `<span class="b3-live-dot" aria-hidden="true"></span><span id="race-status-text">${escapeHtml(runMsg)}</span>`;
   }
 
-  if (race.fork_fallback_reason) {
+  if (simulated(race) || ["parallel_create", "sequential_reuse"].includes(race.fork_mode)) {
+    els.raceFallbackBanner.textContent = executionLabel(race);
+    els.raceFallbackBanner.hidden = false;
+  } else if (race.fork_fallback_reason) {
     const badge = formatFallbackBadgeLabel(race);
     els.raceFallbackBanner.innerHTML = `<span class="inline-info-badge">${escapeHtml(badge)}</span><span>${escapeHtml(race.fork_fallback_reason)}</span>`;
     els.raceFallbackBanner.hidden = false;
@@ -921,7 +1045,11 @@ function renderRace(race) {
   els.btnExportJson.disabled = false;
 
   // Render racing lane cards and preserve terminal scroll positions
-  els.laneGrid.innerHTML = race.lanes.map((lane) => renderLaneCardHtml(lane, race)).join("");
+  const opened = new Set(Array.from(els.laneGrid.querySelectorAll("details[open]"), el => el.dataset.checks));
+  const scale = isRunning ? liveScale(race.lanes, Date.now()) : raceScale(race.lanes);
+  const timed = race.lanes.some(lane => lane.total_ms != null);
+  els.laneGrid.innerHTML = (timed || isRunning ? comparisonAxis(scale) : "") +
+    race.lanes.map(lane => renderLaneCardHtml(lane, race, scale, opened.has(lane.id))).join("");
   restoreTerminalScrollPositions(savedScrolls);
 
   // Show diff workbench if any lane has candidate code
@@ -945,9 +1073,9 @@ function renderRace(race) {
   }
 }
 
-function renderLaneCardHtml(lane, race = state.currentRace) {
+function renderLaneCardHtml(lane, race, scale, expanded) {
   const classes = ["lane-col", lane.is_winner ? "is-winner" : ""].filter(Boolean).join(" ");
-  const isPass = lane.status === "passed" || (lane.exit_code === 0 && lane.status !== "failed");
+  const isPass = lane.status === "passed";
   const isFail = lane.status === "failed" || lane.status === "error" || (lane.exit_code !== null && lane.exit_code !== 0);
   const termToneClass = isFail ? " is-fail-output" : isPass ? " is-pass-output" : "";
 
@@ -958,54 +1086,38 @@ function renderLaneCardHtml(lane, race = state.currentRace) {
         ? formatMs(Math.max(0, Date.now() - Date.parse(lane.started_at)))
         : "--";
 
-  const secondaryMetric =
-    lane.exec_ms !== null && lane.exec_ms !== undefined
-      ? `${formatMs(lane.exec_ms)} tests`
-      : lane.infer_ms !== null && lane.infer_ms !== undefined
-        ? `${formatMs(lane.infer_ms)} infer`
-        : lane.status === "failed" || lane.status === "error"
-          ? "no test run"
-          : "running…";
-
   const hasPatch = Boolean(lane.candidate_code);
-  const canInspect = hasPatch || (Array.isArray(lane.logs) && lane.logs.length > 0);
-
+  const canInspect = hasPatch || Boolean(lane.logs?.length);
+  const running = isRaceActive(race) && lane.total_ms == null && lane.started_at;
+  const width = Math.min(100, 100 * laneMillis(lane, Date.now()) / scale);
+  const id = escapeHtml(lane.id);
+  const [first, retry] = testAttempts(lane);
   return `
-    <article class="${classes}" data-lane-id="${escapeHtml(lane.id)}">
-      <div class="lane-head">
-        <div class="lane-head-top">
-          <span class="lane-num tabular-nums">Lane 0${lane.lane_index + 1}</span>
-          ${renderLanePill(lane)}
-        </div>
-        <div class="lane-title" title="${escapeHtml(lane.strategy_label)}">${escapeHtml(lane.strategy_label)}</div>
-        <div class="lane-metric-line tabular-nums">
-          <span class="lane-metric-primary" data-lane-elapsed="${escapeHtml(lane.id)}">${escapeHtml(elapsedVal)}</span>
-          <span class="lane-dot-sep" aria-hidden="true">·</span>
-          <span>${escapeHtml(secondaryMetric)}</span>
-        </div>
-      </div>
-
-      <div class="lane-terminal${termToneClass}" data-lane-terminal="${escapeHtml(lane.id)}">${buildCompactTerminalHtml(lane, race)}</div>
-
-      <div class="lane-footer">
-        <span class="diff-stat-chip tabular-nums">
-          ${
-            hasPatch
-              ? `<span class="stat-add">+${lane.diff_additions}</span><span class="stat-del">-${lane.diff_deletions}</span>`
-              : `<span class="mono-subtle">--</span>`
-          }
+    <article class="${classes}" data-lane-id="${id}">
+      <button class="compare-row${running ? " in-progress" : isFail ? " is-failed" : ""}" type="button" data-action="select-patch" data-lane-id="${id}"
+              aria-controls="diff-section" aria-pressed="false" ${hasPatch ? "" : "disabled"}>
+        <span class="lane-label"><span class="lane-num">0${lane.lane_index + 1}</span>${escapeHtml(lane.strategy_label)}</span>
+        <span class="attempts">
+          ${attemptCell(first, "First")}${attemptCell(retry, "Retry")}
         </span>
-        <div class="lane-actions">
-          <button type="button" class="b3-btn b3-btn-raised" data-size="xs" data-action="inspect-lane" data-lane-id="${escapeHtml(lane.id)}" ${canInspect ? "" : "disabled"}>
-            ${ICON_DIFF_12}<span>Diff</span>
-          </button>
-          <button type="button" class="b3-btn b3-btn-raised" data-size="xs" data-action="copy-lane" data-lane-id="${escapeHtml(lane.id)}" ${hasPatch ? "" : "disabled"}>
-            ${ICON_COPY_12}<span>Copy</span>
-          </button>
+        <span class="track" aria-hidden="true"><span style="width:${width}%"></span></span>
+        <span class="time" data-lane-elapsed="${id}">${escapeHtml(elapsedVal)}</span>
+        ${renderLanePill(lane)}
+      </button>
+      <button type="button" class="trace-link b3-btn b3-btn-quiet" data-size="sm" data-action="inspect-log"
+        data-lane-id="${id}" aria-label="Log for ${escapeHtml(lane.strategy_label)}" ${canInspect ? "" : "disabled"}>Log ↗</button>
+      <details class="checks" data-checks="${id}" ${expanded ? "open" : ""}>
+        <summary aria-label="Checks for ${escapeHtml(lane.strategy_label)}">Checks</summary>
+        <div class="lane-terminal${termToneClass}" data-lane-terminal="${id}">${buildCompactTerminalHtml(lane, race)}</div>
+        <div class="lane-footer">
+          <span class="mono-subtle">Tests · ${formatMs(lane.exec_ms)}</span>
+          <div class="lane-actions">
+            <button type="button" class="b3-btn b3-btn-raised" data-size="sm" data-action="inspect-lane" data-lane-id="${id}" ${canInspect ? "" : "disabled"}>${ICON_DIFF_12} Inspect</button>
+            <button type="button" class="b3-btn b3-btn-raised" data-size="sm" data-action="copy-lane" data-lane-id="${id}" ${hasPatch ? "" : "disabled"}>${ICON_COPY_12} Copy</button>
+          </div>
         </div>
-      </div>
-    </article>
-  `;
+      </details>
+    </article>`;
 }
 
 function appendLogDomOnly(laneId, _entry) {
@@ -1015,7 +1127,17 @@ function appendLogDomOnly(laneId, _entry) {
   }
 }
 
+function laneMillis(lane, now) {
+  return lane.total_ms ?? (lane.started_at ? Math.max(0, now - (Date.parse(lane.started_at) || now)) : 0);
+}
+
+function liveScale(lanes, now) {
+  const max = Math.max(2000, ...lanes.map(lane => laneMillis(lane, now)));
+  return 2000 * 2 ** Math.ceil(Math.log2(max / 2000));
+}
+
 function startElapsedLoop() {
+  let lastDraw = 0;
   if (state.timerRaf !== null) return;
   const tick = () => {
     const race = state.currentRace;
@@ -1024,13 +1146,25 @@ function startElapsedLoop() {
       return;
     }
     const now = Date.now();
-    for (const lane of race.lanes) {
-      if (lane.total_ms === null && lane.started_at) {
-        const el = els.laneGrid.querySelector(`[data-lane-elapsed="${CSS.escape(lane.id)}"]`);
-        if (el) {
-          el.textContent = formatMs(Math.max(0, now - Date.parse(lane.started_at)));
-        }
+    if (now - lastDraw >= 50) {
+      lastDraw = now;
+      const scale = liveScale(race.lanes, now);
+      const axis = els.laneGrid.querySelector(".comparison-axis");
+      if (axis && Number(axis.dataset.scale) !== scale) {
+        axis.dataset.scale = String(scale);
+        axis.querySelectorAll("div span").forEach((tick, i) => {
+          if (i) tick.textContent = formatMs(scale * i / 4);
+        });
       }
+      const rows = els.laneGrid.querySelectorAll(".compare-row");
+      race.lanes.forEach((lane, i) => {
+        if (!rows[i]) return;
+        const elapsed = laneMillis(lane, now);
+        rows[i].querySelector(".track span").style.width = `${100 * elapsed / scale}%`;
+        if (lane.total_ms == null && lane.started_at) {
+          rows[i].querySelector(".time").textContent = formatMs(elapsed);
+        }
+      });
     }
     state.timerRaf = requestAnimationFrame(tick);
   };
@@ -1048,30 +1182,16 @@ function stopElapsedLoop() {
 function renderDiffSection(race) {
   els.diffSection.hidden = false;
   const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
-  els.diffLaneTabs.innerHTML = lanesWithCode
-    .map((lane) => {
-      const selected = lane.id === state.activeDiffLaneId;
-      const badge = lane.is_winner ? "P1" : lane.status === "passed" ? "Pass" : "Fail";
-      return `
-        <button
-          type="button"
-          role="tab"
-          class="diff-tab"
-          data-diff-lane-id="${escapeHtml(lane.id)}"
-          aria-selected="${selected ? "true" : "false"}"
-        >
-          <span>L0${lane.lane_index + 1} ${escapeHtml(lane.strategy_short)}</span>
-          <span class="tab-badge">${badge}</span>
-        </button>
-      `;
-    })
-    .join("");
+  for (const row of els.laneGrid.querySelectorAll(".compare-row")) {
+    row.setAttribute("aria-pressed", String(row.dataset.laneId === state.activeDiffLaneId));
+  }
 
   const activeLane = lanesWithCode.find((l) => l.id === state.activeDiffLaneId) || lanesWithCode[0];
   if (!activeLane) return;
 
   els.diffMetaStrip.innerHTML = `
     <span><strong>${escapeHtml(activeLane.strategy_label)}</strong></span>
+    ${simulated(race) ? "<span>Simulated result</span>" : ""}
     <span>Exit code <strong>${activeLane.exit_code ?? "--"}</strong></span>
     <span>Total <strong>${formatMs(activeLane.total_ms)}</strong></span>
     <span>Tests <strong>${formatMs(activeLane.exec_ms)}</strong></span>
@@ -1199,7 +1319,7 @@ function openDiffDialog(laneId) {
     state.modalDiffMode = "raw";
     syncModalDiffButtons("raw");
   }
-  els.diffDialogEyebrow.textContent = `Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "P1 winner" : lane.status}`;
+  els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "P1 winner" : lane.status}`;
   els.diffDialogTitle.textContent = `${lane.strategy_label} — ${race.title}`;
   els.diffDialogMeta.innerHTML = `
     <span>Sandbox <strong class="mono">${escapeHtml(lane.sandbox_id || "—")}</strong></span>
@@ -1288,7 +1408,7 @@ function openTimingDialog() {
     ? `<div class="inline-info" style="margin-bottom:14px"><span class="inline-info-badge">${escapeHtml(formatFallbackBadgeLabel(race))}</span><span>${escapeHtml(race.fork_fallback_reason)}</span></div>`
     : "";
 
-  els.timingDialogBody.innerHTML = `${summaryStrip}${fallbackNoteHtml}${phasesHtml}`;
+  els.timingDialogBody.innerHTML = `<p class="b3-label">${escapeHtml(executionLabel(race))}</p>${summaryStrip}${fallbackNoteHtml}${phasesHtml}`;
   els.timingDialog.showModal();
 }
 
@@ -1421,7 +1541,7 @@ async function launchRace(event) {
     state.activeDiffLaneId = null;
     renderRace(data.race);
     attachRaceStream(data.race.id);
-    document.getElementById("pit-wall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    els.raceSummary.scrollIntoView({ block: "start" });
   } catch (err) {
     showFormError(err instanceof Error ? err.message : "Failed to launch race");
   } finally {
@@ -1632,6 +1752,11 @@ async function loadHistory() {
     const stats = data.stats || {};
 
     els.historyCountBadge.textContent = String(stats.total_races ?? races.length);
+    const hasDemo = races.some(simulated);
+    const partial = stats.total_races > races.length;
+    document.getElementById("history-provenance").textContent = hasDemo
+      ? "Includes simulated times and test results"
+      : partial ? "All modes combined, including any simulations" : "All saved execution modes";
     renderStats(stats);
     renderStrategyChart(stats.strategies || []);
     renderHistoryTable(races);
@@ -1648,11 +1773,11 @@ function renderStats(stats) {
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.avg_boot_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="b3-label">Avg 5× fork</span>
+      <span class="b3-label">Avg lane setup</span>
       <span class="stat-mini-val is-accent">${escapeHtml(formatMs(stats.avg_fork_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="b3-label">Fastest fork</span>
+      <span class="b3-label">Fastest setup</span>
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.fastest_fork_ms))}</span>
     </div>
     <div class="stat-mini">
@@ -1709,7 +1834,7 @@ function renderHistoryTable(races) {
           : r.status;
       return `
         <tr class="${selected}" data-race-id="${escapeHtml(r.id)}">
-          <th scope="row" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</th>
+          <th scope="row" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}${simulated(r) ? " · Simulated" : ["parallel_create", "sequential_reuse"].includes(r.fork_mode) ? " · Fallback" : ""}</th>
           <td class="mono-subtle">${r.language === "python" ? "Python" : "Node"}</td>
           <td class="tabular-nums">${escapeHtml(formatMs(r.boot_ms))}</td>
           <td class="tabular-nums" style="color:var(--hp4-accent-text);font-weight:600">${escapeHtml(formatMs(r.fork_ms))}</td>
@@ -1743,7 +1868,7 @@ async function loadRaceById(raceId, options = {}) {
       attachRaceStream(data.race.id);
     }
     if (shouldScroll) {
-      document.getElementById("pit-wall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      els.raceSummary.scrollIntoView({ block: "start" });
     }
   } catch {
     showToast("Failed to fetch race details");
@@ -1806,26 +1931,38 @@ function exportRaceMarkdown() {
   const lines = [
     `# B3IQ Fork Arena Report — ${race.title}`,
     "",
+    `> ${executionLabel(race)}`,
+    `> ${testSummary(race)}`,
+    "",
     `- Race ID: \`${race.id}\``,
     `- Model: \`${race.model}\``,
     `- Runtime: \`${race.language}\``,
     `- Base MicroVM Boot: **${formatMs(race.boot_ms)}**`,
-    `- ${race.fork_count}× Firecracker Fork (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
+    `- Lane setup (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
+    ...(race.fork_fallback_reason ? [`- Fallback reason: ${race.fork_fallback_reason}`] : []),
     `- Teardown: ${sandboxCounts.cleaned}/${sandboxCounts.total} VMs cleaned in ${formatMs(race.cleanup_ms)}`,
     `- Winner: **${race.winner_strategy || "None"}** (${formatMs(race.winner_total_ms)})`,
     "",
-    "## Lane Telemetry",
+    "## Shared test results",
     "",
-    "| Lane | Strategy | Status | Attempts | Infer | Tests | Total | Delta |",
-    "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+    "| Lane | Strategy | First | Retry | Exit | Infer | Tests | Total | Delta |",
+    "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
     ...race.lanes.map(
       (l) =>
-        `| L0${l.lane_index + 1} | ${l.strategy_label} | ${l.is_winner ? "P1 PASS" : l.status.toUpperCase()} | ${l.attempt}/${l.max_attempts} | ${formatMs(l.infer_ms)} | ${formatMs(l.exec_ms)} | ${formatMs(l.total_ms)} | +${l.diff_additions}/-${l.diff_deletions} |`,
+        `| L0${l.lane_index + 1} | ${l.strategy_label} | ${testAttempts(l).map(value => value || "—").join(" | ")} | ${l.exit_code ?? "—"} | ${formatMs(l.infer_ms)} | ${formatMs(l.exec_ms)} | ${formatMs(l.total_ms)} | +${l.diff_additions}/-${l.diff_deletions} |`,
     ),
   ];
 
+  function appendCode(title, language, content) {
+    const runs = content.match(/`+/g) || [];
+    const fence = "`".repeat(runs.reduce((n, run) => Math.max(n, run.length + 1), 3));
+    lines.push("", `## ${title}`, "", fence + language, content, fence);
+  }
+  if (race.test_code) {
+    appendCode("Shared test suite", race.language, race.test_code);
+  }
   if (winLane?.diff_text) {
-    lines.push("", "## Winning Unified Diff", "", "```diff", winLane.diff_text.trimEnd(), "```");
+    appendCode("Winning Unified Diff", "diff", winLane.diff_text.trimEnd());
   }
   downloadFile(`${race.id}-report.md`, `${lines.join("\n")}\n`, "text/markdown;charset=utf-8");
   showToast("Exported Markdown report");
@@ -1835,12 +1972,28 @@ function exportRaceJson() {
   closeMenus();
   const race = state.currentRace;
   if (!race) return;
-  downloadFile(`${race.id}-trace.json`, JSON.stringify(race, null, 2), "application/json;charset=utf-8");
+  const report = {
+    ...race,
+    evidence: {
+      simulated: simulated(race),
+      execution: executionLabel(race),
+      summary: testSummary(race),
+      attempts: race.lanes.map(lane => ({ lane_id: lane.id, results: testAttempts(lane) })),
+    },
+  };
+  downloadFile(`${race.id}-trace.json`, JSON.stringify(report, null, 2), "application/json;charset=utf-8");
   showToast("Exported JSON telemetry");
 }
 
 // ---------------- Event Bindings ----------------
 function bindEvents() {
+  document.getElementById("race-preview").addEventListener("click", () => renderIdleLanes(true));
+  document.getElementById("btn-suite").addEventListener("click", event => {
+    const source = document.getElementById("suite-source");
+    source.hidden = !source.hidden;
+    event.currentTarget.setAttribute("aria-expanded", String(!source.hidden));
+    event.currentTarget.textContent = source.hidden ? "View shared tests" : "Hide shared tests";
+  });
   els.btnThemeToggle.addEventListener("click", toggleColorScheme);
 
   els.btnHistoryJump.addEventListener("click", () => {
@@ -1914,7 +2067,16 @@ function bindEvents() {
     const laneId = btn.dataset.laneId;
     const lane = state.currentRace.lanes.find((l) => l.id === laneId);
     if (!lane) return;
-    if (btn.dataset.action === "inspect-lane") {
+    if (btn.dataset.action === "select-patch" && lane.candidate_code) {
+      state.activeDiffLaneId = lane.id;
+      renderDiffSection(state.currentRace);
+    } else if (btn.dataset.action === "inspect-log") {
+      state.modalDiffMode = "raw";
+      syncModalDiffButtons("raw");
+      openDiffDialog(lane.id);
+    } else if (btn.dataset.action === "inspect-lane") {
+      state.modalDiffMode = "split";
+      syncModalDiffButtons("split");
       if (lane.candidate_code) {
         state.activeDiffLaneId = lane.id;
         renderDiffSection(state.currentRace);
@@ -1923,13 +2085,6 @@ function bindEvents() {
     } else if (btn.dataset.action === "copy-lane" && lane.candidate_code) {
       void copyText(lane.candidate_code, `Copied ${lane.strategy_short} patch`);
     }
-  });
-
-  els.diffLaneTabs.addEventListener("click", (e) => {
-    const tab = e.target.closest("[data-diff-lane-id]");
-    if (!tab || !state.currentRace) return;
-    state.activeDiffLaneId = tab.dataset.diffLaneId;
-    renderDiffSection(state.currentRace);
   });
 
   for (const btn of document.querySelectorAll("[data-diff-mode]")) {
@@ -1958,6 +2113,8 @@ function bindEvents() {
   });
 
   els.btnOpenDiffModal.addEventListener("click", () => {
+    state.modalDiffMode = state.diffMode;
+    syncModalDiffButtons(state.diffMode);
     if (state.activeDiffLaneId) openDiffDialog(state.activeDiffLaneId);
   });
 

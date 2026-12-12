@@ -25,12 +25,10 @@
     <header class="topbar">
       <div class="topbar-inner b3-topbar">
         <div class="b3-topbar-left brand">
-          <span class="b3-brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
-              <g transform="translate(14 14) scale(0.072) translate(-160.41 -103.17)">
-                <path d="M231.076 91.958H237.162C243.305 91.958 247.826 91.4364 250.724 90.3931C253.738 89.3499 255.244 86.51 255.244 81.8734C255.244 76.5413 254.201 73.0638 252.115 71.441C250.028 69.7023 245.45 68.8329 238.379 68.8329H236.814L219.246 68.3113L204.287 68.8329C199.187 68.8329 195.303 69.7602 192.637 71.6149C190.087 73.3536 188.812 76.6572 188.812 81.5256V84.6553H156.124C156.124 70.7455 158.326 61.1245 162.731 55.7924C167.252 50.4603 174.265 47.3886 183.77 46.5772C193.391 45.6498 198.671 45.1282 203.076 45.0123C207.597 44.7805 213.393 44.6646 220.463 44.6646H225.158L250.376 45.1862C263.59 45.1862 273.153 47.4465 279.065 51.9672C285.093 56.372 288.106 64.9497 288.106 77.7004C288.106 81.4097 287.875 84.5394 287.411 87.0895C286.947 89.6397 285.904 92.1319 284.281 94.5661C282.774 96.8844 279.876 98.797 275.588 100.304C270.487 101.695 266.894 102.68 264.807 103.26C274.892 104.419 281.789 106.737 285.498 110.215C289.208 113.576 291.062 120.241 291.062 130.21C291.062 140.411 288.164 148.235 282.369 153.683C276.689 159.015 264.46 161.681 245.681 161.681H219.942L199.418 161.507C184.118 161.507 172.932 159.421 165.861 155.248C158.906 150.959 155.428 141.628 155.428 127.254L155.776 120.995H187.595C187.595 127.138 188.638 131.485 190.725 134.035C192.811 136.469 196.868 137.687 202.896 137.687L221.333 137.86H239.074L243.073 138.034C247.594 138.034 251.187 137.281 253.853 135.774C256.635 134.267 258.026 131.311 258.026 126.906C258.026 122.038 256.925 118.734 254.723 116.996C252.52 115.141 248.927 114.214 243.943 114.214L235.423 114.388H209.336V91.958H231.076Z" fill="#ffffff" />
-                <path d="M29.7458 45.4004H125.369C138.707 45.4004 145.983 46.613 152.046 49.5579C161.4 54.4083 165.211 62.2037 165.211 76.9282C165.211 91.6527 160.014 99.7944 149.101 101.873C160.014 104.731 165.038 113.306 165.038 130.11C165.038 146.913 161.227 152.11 152.046 156.96C146.676 159.732 138.707 160.944 125.369 160.944H29.7458V45.4004ZM114.455 91.4794C121.211 91.4794 123.636 91.133 125.888 90.0936C128.66 88.5345 130.392 85.4164 130.392 81.4321C130.392 77.4478 128.14 73.2903 124.329 71.9045C122.077 71.2116 120.345 71.0384 113.589 71.0384H64.0453V91.4794H114.455ZM114.455 135.133C121.211 135.133 123.636 134.787 125.888 133.747C128.66 132.188 130.392 129.07 130.392 125.086C130.392 121.102 128.14 116.944 124.329 115.558C122.077 114.865 120.345 114.692 113.589 114.692H64.0453V135.133H114.455Z" fill="#ffffff" />
-              </g>
+          <span class="b3-brand-mark b3-product" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 10v12 M9 19c0-5 14-2 14-9 M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0 M20 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0" />
+              <path class="signal" stroke-width="2.45" d="M7 24a2 2 0 1 0 4 0 2 2 0 1 0-4 0" />
             </svg>
           </span>
           <h1>Fork Arena</h1>
@@ -46,7 +44,7 @@
 
           <button
             type="button"
-            id="btn-history-jump"
+            id="btn-history-jump" aria-label="History"
             class="b3-btn b3-btn-raised"
             data-size="sm"
             title="Jump to strategy leaderboard and race history (H)"
@@ -83,33 +81,6 @@
     </header>
 
     <main class="workspace">
-      <!-- Unified 4-Column Telemetry Strip (Zero corner badges or nested pills) -->
-      <section class="b3-strip kpi-strip" aria-label="Race telemetry metrics">
-        <div class="kpi-tile">
-          <span class="b3-label">Base boot</span>
-          <div class="b3-kpi" id="kpi-boot-ms">--<span class="kpi-unit"> ms</span></div>
-          <div class="kpi-sub" id="kpi-seed-sub">Egress-deny microVM</div>
-        </div>
-
-        <div class="kpi-tile">
-          <span class="b3-label" id="kpi-fork-heading">5× fork</span>
-          <div class="b3-kpi" id="kpi-fork-ms">--<span class="kpi-unit"> ms</span></div>
-          <div class="kpi-sub" id="kpi-fork-sub">Copy-on-write clone</div>
-        </div>
-
-        <div class="kpi-tile">
-          <span class="b3-label">Winner</span>
-          <div class="b3-kpi kpi-value-text" id="kpi-winner-name">Standby</div>
-          <div class="kpi-sub" id="kpi-winner-sub">Fastest passing lane wins</div>
-        </div>
-
-        <div class="kpi-tile">
-          <span class="b3-label">Pass rate</span>
-          <div class="b3-kpi" id="kpi-pass-rate">--</div>
-          <div class="kpi-sub" id="kpi-cleanup-sub">Automatic teardown</div>
-        </div>
-      </section>
-
       <!-- Streamlined Benchmark Challenge Card -->
       <section class="b3-card deck-card" aria-label="Benchmark challenge">
         <div class="deck-row-top">
@@ -150,17 +121,17 @@
 
             <div class="deck-launch-group">
               <input id="input-fork-count" name="fork_count" type="hidden" value="5" />
-              <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Parallel forks">
+              <div id="fork-count-seg" class="b3-seg" data-size="lg" role="group" aria-label="Number of strategies">
                 <button type="button" data-fork-count="2" aria-pressed="false">2</button>
                 <button type="button" data-fork-count="3" aria-pressed="false">3</button>
-                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5 VMs</button>
+                <button type="button" data-fork-count="5" class="active" aria-pressed="true">5 lanes</button>
               </div>
 
               <button type="submit" id="btn-launch" class="b3-btn b3-btn-brand" title="Launch speculative fork race (⌘↩)">
                 <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M5 3.5 12.5 8 5 12.5V3.5Z" fill="currentColor" />
                 </svg>
-                <span class="btn-label" id="btn-launch-label">Race 5 VMs</span>
+                <span class="btn-label" id="btn-launch-label">Race 5 strategies</span>
               </button>
             </div>
           </div>
@@ -223,15 +194,43 @@
         </form>
       </section>
 
+      <!-- Unified 4-Column Telemetry Strip (Zero corner badges or nested pills) -->
+      <section id="race-summary" class="b3-strip kpi-strip" hidden aria-label="Race telemetry metrics">
+        <div class="kpi-tile">
+          <span class="b3-label">Base boot</span>
+          <div class="b3-kpi" id="kpi-boot-ms">--<span class="kpi-unit"> ms</span></div>
+          <div class="kpi-sub" id="kpi-seed-sub">Egress-deny microVM</div>
+        </div>
+
+        <div class="kpi-tile">
+          <span class="b3-label" id="kpi-fork-heading">5× fork</span>
+          <div class="b3-kpi" id="kpi-fork-ms">--<span class="kpi-unit"> ms</span></div>
+          <div class="kpi-sub" id="kpi-fork-sub">Copy-on-write clone</div>
+        </div>
+
+        <div class="kpi-tile">
+          <span class="b3-label">Winner</span>
+          <div class="b3-kpi kpi-value-text" id="kpi-winner-name">Standby</div>
+          <div class="kpi-sub" id="kpi-winner-sub">Fastest passing lane wins</div>
+        </div>
+
+        <div class="kpi-tile">
+          <span class="b3-label">Pass rate</span>
+          <div class="b3-kpi" id="kpi-pass-rate">--</div>
+          <div class="kpi-sub" id="kpi-cleanup-sub">Automatic teardown</div>
+        </div>
+      </section>
+
       <!-- Live 5-Lane Racing Wall -->
       <section id="pit-wall" class="b3-card pit-panel" data-kind="box" aria-labelledby="pit-heading">
         <div class="b3-panel-head">
           <div class="panel-head-title">
-            <h2 id="pit-heading" class="b3-heading">Racing lanes</h2>
+            <h2 id="pit-heading" class="b3-heading">Strategy comparison</h2>
             <span id="pit-race-title" class="panel-head-sub"></span>
           </div>
 
-          <div class="pit-toolbar">
+          <button type="button" class="b3-btn b3-btn-raised" id="race-preview" data-size="sm">Replay example</button>
+          <div class="pit-toolbar" hidden>
             <span id="race-status-banner" class="b3-status-inline tabular-nums" data-tone="live">
               <span id="race-status-text">Ready</span>
             </span>
@@ -284,7 +283,15 @@
         <div class="b3-card-body pit-body">
           <div id="race-fallback-banner" class="inline-info" role="status" hidden></div>
           <div id="race-error-banner" class="inline-alert" role="alert" hidden></div>
-          <div id="lane-grid" class="lane-grid" style="--lanes: 5" aria-live="polite"></div>
+          <div id="suite-evidence" hidden>
+            <div class="suite-summary">
+              <span id="suite-outcome"></span>
+              <button type="button" class="b3-btn b3-btn-raised" data-size="sm" id="btn-suite"
+                aria-controls="suite-source" aria-expanded="false">View shared tests</button>
+            </div>
+            <pre id="suite-source" class="mono" tabindex="0" hidden></pre>
+          </div>
+          <div id="lane-grid" class="lane-grid" aria-label="Strategy runtimes"></div>
         </div>
       </section>
 
@@ -292,7 +299,7 @@
       <section id="diff-section" class="b3-card diff-panel" data-kind="box" aria-labelledby="diff-heading" hidden>
         <div class="b3-panel-head">
           <div class="panel-head-title">
-            <h2 id="diff-heading" class="b3-heading">Winning diff &amp; strategy comparison</h2>
+            <h2 id="diff-heading" class="b3-heading">Patch preview</h2>
           </div>
           <div class="diff-controls">
             <div class="b3-seg" role="group" aria-label="Diff view mode">
@@ -316,7 +323,6 @@
         </div>
 
         <div class="b3-card-body diff-body">
-          <div id="diff-lane-tabs" class="diff-lane-tabs" role="tablist" aria-label="Select lane patch"></div>
           <div id="diff-meta-strip" class="diff-meta-strip tabular-nums"></div>
           <div id="diff-viewport" class="diff-viewport"></div>
         </div>
@@ -336,6 +342,7 @@
             </button>
           </div>
           <div class="b3-card-body leaderboard-body">
+            <p class="b3-label" id="history-provenance"></p>
             <div id="stats-strip" class="stats-strip tabular-nums"></div>
             <div id="strategy-chart" class="strategy-chart" aria-label="Strategy win rate chart"></div>
           </div>
