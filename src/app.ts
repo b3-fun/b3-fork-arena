@@ -77,10 +77,13 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     return c.json({ presets: PRESET_CHALLENGES });
   });
 
+  // A node can reject Codex before its first model call. Keep discovery and
+  // validation in sync so stale clients cannot launch an unsupported third lane.
+  const roster = RACERS.filter(racer => !("experimental" in racer) || config.enableCodex);
   app.get("/api/strategies", (c) => {
     return c.json({
       demo_mode: config.demoMode,
-      harnesses: config.demoMode ? [] : RACERS,
+      harnesses: config.demoMode ? [] : roster,
       repair_goals: GOALS,
       strategies: SOLVER_STRATEGIES.map((s) => ({
         id: s.id,
@@ -116,7 +119,7 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     if (config.demoMode && body.solver === "harness") {
       return c.json({ error:"demo_only", detail:"Managed harnesses require live mode. Simulate strategies instead." },400);
     }
-    const parsed = validateRaceInput(body);
+    const parsed = validateRaceInput(body, roster.length);
     if (!parsed.ok) {
       return c.json({ error: "validation_error", detail: parsed.error }, 400);
     }
@@ -400,6 +403,7 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
 
 function validateRaceInput(
   body: Record<string, unknown>,
+  harnessCount: number,
 ): { ok: true; value: CreateRaceInput } | { ok: false; error: string } {
   const presetId = typeof body.preset_id === "string" && body.preset_id.trim() ? body.preset_id.trim() : null;
   const preset = findPresetById(presetId);
@@ -456,7 +460,11 @@ function validateRaceInput(
     return { ok: false, error: "fork_count must be an integer between 2 and 5" };
   }
 
-  if (managed && forkCount > RACERS.length) return {ok:false,error:"Choose two or three managed harnesses."};
+  if (managed && forkCount > harnessCount) {
+    return {ok:false, error:harnessCount === 2
+      ? "Codex is unavailable on this node. Choose OpenCode and Claude Code."
+      : "Choose two or three managed harnesses."};
+  }
   return {
     ok: true,
     value: {

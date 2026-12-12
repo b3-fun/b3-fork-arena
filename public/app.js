@@ -295,6 +295,7 @@ function chooseSolver(solver) {
   }
   document.querySelector('[data-fork-count="5"]').hidden = managed;
   const third = document.querySelector('[data-fork-count="3"]');
+  els.forkCountSeg.hidden = managed && state.harnesses.length === 2;
   third.textContent = managed ? "+ Codex" : "3";
   third.title = managed ? "Experimental. Codex may stop before tests." : "Three strategies";
   document.querySelector('[data-fork-count="2"]').textContent = managed ? "Duo" : "2";
@@ -328,7 +329,7 @@ function updateBrief() {
   document.getElementById("brief-row").hidden = state.demoMode;
   document.getElementById("race-cost").textContent = state.demoMode ? "Offline"
     : managed && count === 3 ? "Uses credits · Experimental Codex may stop before tests."
-    : managed ? "Uses credits · Up to 130s. A lane may time out." : "Uses credits · One retry per lane";
+    : managed ? "Uses credits · Up to 130s per lane." : "Uses credits · One retry per lane";
 }
 
 function syncLaunchControls() {
@@ -511,7 +512,7 @@ function updateEditorMeta() {
 }
 
 function setForkCount(count) {
-  const normalized = state.solver === "harness" && count > 3 ? 2 : [2, 3, 5].includes(Number(count)) ? Number(count) : 5;
+  const normalized = state.solver === "harness" && count > state.harnesses.length ? 2 : [2, 3, 5].includes(Number(count)) ? Number(count) : 5;
   state.forkCount = normalized;
   for (const btn of els.forkCountSeg.querySelectorAll("button[data-fork-count]")) {
     const active = Number(btn.dataset.forkCount) === normalized;
@@ -577,7 +578,7 @@ function testAttempts(lane) {
   let result = "Pending";
   if (lane.status === "passed") result = "Pass";
   else if (lane.status === "failed" || lane.status === "error") {
-    if (/timed out/i.test(lane.error_message || "")) result = "Timeout";
+    if (/timed out|time limit reached/i.test(lane.error_message || "")) result = "Timeout";
     else if (/^Tests exited with code/i.test(lane.error_message || "")) result = "Fail";
     else result = "No result";
   }
@@ -786,7 +787,7 @@ function renderIdleLanes(replay = false) {
 function renderLanePill(lane) {
   if (lane.status === "passed") {
     if (lane.is_winner) {
-      return `<span class="b3-pill tabular-nums" data-tone="brand">${ICON_CHECK_12}<span>Winner</span></span>`;
+      return `<span class="b3-pill tabular-nums" data-tone="brand">${ICON_CHECK_12}<span>First</span></span>`;
     }
     return `<span class="b3-pill" data-tone="quiet">${ICON_CHECK_12}<span>Passed</span></span>`;
   }
@@ -1125,7 +1126,12 @@ function renderRace(race) {
   // 3. Winner
   if (race.winner_strategy) {
     els.kpiWinnerName.textContent = race.winner_strategy;
-    els.kpiWinnerSub.textContent = `First pass · ${formatMs(race.winner_total_ms)}`;
+    const missing = !isRunning && race.lanes.some(l => {
+      const [first, retry] = testAttempts(l);
+      return ["No result", "Timeout"].includes(retry || first);
+    });
+    const comparison = missing ? "Partial race" : isRunning ? "Still racing" : "Verified";
+    els.kpiWinnerSub.textContent = `${simulated(race) ? "Simulated" : comparison} · ${formatMs(race.winner_total_ms)}`;
   } else if (isRunning) {
     els.kpiWinnerName.textContent = "Racing…";
     els.kpiWinnerSub.textContent = "First passing lane wins";
@@ -1482,7 +1488,7 @@ function openDiffDialog(laneId) {
     state.modalDiffMode = "raw";
     syncModalDiffButtons("raw");
   }
-  els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "P1 winner" : lane.status}`;
+  els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "First pass" : lane.status}`;
   els.diffDialogTitle.textContent = `${lane.strategy_label} — ${race.title}`;
   els.diffDialogMeta.innerHTML = `
     <span>Sandbox <strong class="mono">${escapeHtml(lane.sandbox_id || "—")}</strong></span>
@@ -2077,7 +2083,7 @@ function renderStats(stats) {
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.fastest_fork_ms))}</span>
     </div>
     <div class="stat-mini">
-      <span class="b3-label">Fastest win</span>
+      <span class="b3-label">Fastest pass</span>
       <span class="stat-mini-val">${escapeHtml(formatMs(stats.fastest_pass_ms))}</span>
     </div>
   `;
@@ -2086,7 +2092,7 @@ function renderStats(stats) {
 function renderStrategyChart(rows) {
   if (!rows.length) {
     els.strategyChart.innerHTML =
-      '<p class="b3-label" style="margin:0">Run a race to compare win rates and times.</p>';
+      '<p class="b3-label" style="margin:0">Run a race to compare first passes and times.</p>';
     return;
   }
 
@@ -2099,10 +2105,10 @@ function renderStrategyChart(rows) {
           <div class="chart-row-head">
             <strong>${escapeHtml(row.strategy_label)}</strong>
             <span class="b3-label tabular-nums">
-              ${row.wins}W / ${row.passes}P of ${row.races} (${winPct}% win · avg ${escapeHtml(formatMs(row.avg_total_ms))})
+              ${row.wins} first · ${row.passes}/${row.races} passed · avg ${escapeHtml(formatMs(row.avg_total_ms))}
             </span>
           </div>
-          <svg class="chart-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(row.strategy_label)} win rate ${winPct} percent">
+          <svg class="chart-bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(row.strategy_label)} first pass rate ${winPct} percent">
             <rect x="0" y="0" width="100" height="6" rx="2" fill="var(--app-tbg)" />
             <rect x="0" y="0" width="${passPct}" height="6" rx="2" fill="var(--hp4-data-mass)" opacity="0.35" />
             <rect x="0" y="0" width="${winPct}" height="6" rx="2" fill="var(--hp4-accent)" />
@@ -2249,7 +2255,8 @@ function exportRaceMarkdown() {
     `- Lane setup (${race.fork_mode}): **${formatMs(race.fork_ms)}**`,
     ...(race.fork_fallback_reason ? [`- Fallback reason: ${race.fork_fallback_reason}`] : []),
     `- Teardown: ${sandboxCounts.cleaned}/${sandboxCounts.total} VMs cleaned in ${formatMs(race.cleanup_ms)}`,
-    `- Winner: **${race.winner_strategy || "None"}** (${formatMs(race.winner_total_ms)})`,
+    `- First pass: **${race.winner_strategy || "None"}** (${formatMs(race.winner_total_ms)})`,
+    `- Lane results: ${testSummary(race)}`,
     "",
     "## Shared test results",
     "",

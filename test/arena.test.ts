@@ -20,7 +20,7 @@ import { loadConfig, sanitizeApiKey } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
 import { createUnifiedDiff } from "../src/diff.ts";
 import { DEMO_REFERENCE_SOLUTIONS, PRESET_CHALLENGES } from "../src/presets.ts";
-import { extractCodeFromCompletion } from "../src/strategies.ts";
+import { buildRetryMessages, extractCodeFromCompletion, readSuiteResult } from "../src/strategies.ts";
 import type { RaceRecord } from "../src/types.ts";
 
 interface MockCreateResponse {
@@ -141,6 +141,14 @@ function createMockB3IQServer() {
       res.writeHead(200,{"content-type":"text/event-stream"});
       res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
       await new Promise(r => setTimeout(r,fail ? 50 : 15));
+      if (name.includes("opencode")) {
+        for (const [type,data] of [
+          ["harness.tool.requested", {tool:"Read", summary:"PRIVATE_FAILURE"}],
+          ["harness.tool.completed", {tool:"Read", ok:false}],
+          ["harness.tool.requested", {tool:"PRIVATE_FAILURE"}],
+          ["harness.model.completed", {message:"PRIVATE_FAILURE"}],
+        ]) res.write("event: session.output\ndata: "+JSON.stringify({data:{type,data}})+"\n\n");
+      }
       if (policy.failure === "turn") {
         const error = {code:"turn_failed",detail:"unexpected status 400: use function tools PRIVATE_FAILURE"};
         res.write("event: session.output\ndata: "+JSON.stringify({data:{type:"harness.turn.failed",data:{error}}})+"\n\n");
@@ -321,6 +329,12 @@ function createMockB3IQServer() {
     if (method === "DELETE" && delMatch) {
       const id = decodeURIComponent(delMatch[1]);
       state.deletedSandboxes.push(id);
+      if (policy.failure === "slow-cleanup" && state.deletedSandboxes.length === 1) {
+        // The other lane can finish its repair while the faster lane's VM is still deleting.
+        await new Promise(resolve => setTimeout(resolve, 200));
+        res.writeHead(400, {"content-type":"application/json"}).end(JSON.stringify({code:"teardown_failed"}));
+        return;
+      }
       filesBySandbox.delete(id);
       res.writeHead(204);
       res.end();
@@ -391,6 +405,39 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.equal(phases.length, 6);
     assert.deepEqual(phases[0], { name: "pause", dur_ms: 0.27 });
     assert.deepEqual(phases[5], { name: "total", dur_ms: 176.05 });
+  });
+
+  it("preserves failures from both streams and sends a single failed candidate on managed repair", () => {
+    const messages = buildRetryMessages({
+      initialMessages: [{role:"system", content:"No tools"}, {role:"user", content:"stale source listing"}],
+      previousCode:"export function run() { return false; }", language:"javascript", sourceFilename:"solution.mjs",
+      exitCode:1, stdout:"First assertion" + "x".repeat(12_000) + "Last stdout",
+      stderr:"SyntaxError" + "y".repeat(10_000) + "Last stderr",
+      managed:{title:"Example", contract:"Keep the API", testFilename:"test.mjs", testCode:"test('unchanged', check);"},
+    });
+    const task = messages.map(m => m.content).join("\n");
+    assert.doesNotMatch(task,/stale source listing/);
+    assert.equal(task.match(/export function run/g)?.length, 1);
+    for (const detail of ["First assertion", "Last stdout", "SyntaxError", "Last stderr", "Keep the API", "test('unchanged', check);"]) {
+      assert.ok(task.includes(detail));
+    }
+    assert.ok(task.length < 3200);
+  });
+
+  it("counts executed tests separately from passing checks and rejects incomplete receipts", () => {
+    const read = (body:string) => readSuiteResult("javascript", 3, body);
+    assert.deepEqual(read("ℹ tests 3\nℹ pass 0\nℹ fail 3"), {
+      reportedCount:3, passedCount:0, failedCount:3, covered:true, complete:false,
+    });
+    const pass = "# tests 3\n# pass 3\n# fail 0";
+    assert.equal(read(pass).complete,true);
+    for (const bad of ["", "# pass 3\n# fail 0", pass+"\n# skipped 1", pass+"\n"+pass,
+      "# tests 3\n# pass 2\n# fail 0", "# tests 1\n# pass 0\n# fail 1"]) {
+      assert.equal(read(bad).covered,false);
+    }
+    assert.equal(readSuiteResult("python",4,"Ran 4 tests in 1s\nFAILED (errors=1, failures=1)").passedCount,2);
+    assert.equal(readSuiteResult("python",4,"Ran 4 tests in 1s\nOK (skipped=1)").complete,false);
+    assert.equal(readSuiteResult("python",4,"Ran 4 tests in 1s\nFAILED (errors=1)\nOK").complete,false);
   });
 
   it("extracts code cleanly from fenced and unfenced completions", () => {
@@ -631,6 +678,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3-fork-arena-test-"));
     const config = loadConfig({
       B3IQ_API_URL: mockUrl,
+      FORK_ARENA_CODEX: "1",
       B3IQ_API_KEY: "your-b3iq-api-key-here",
       B3IQ_MODEL: "b3os/default",
       DATA_DIR: tmpDataDir,
@@ -1105,6 +1153,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.match(done.lanes[0].diff_text!,/^--- a\/solution.py/);
     assert.equal(mock.turns.length,3);
     assert.equal(mock.turns[0].task,mock.turns[1].task);
+    for (const turn of mock.turns) assert.match(turn.task, /text-only answer for a separate grader/);
     assert.match(mock.turns[0].task,/Guard against clock rewind/);
     assert.doesNotMatch(JSON.stringify(done),/Untrusted extra text/);
     assert.doesNotMatch(mock.turns[0].task,/Untrusted extra text/);
@@ -1127,6 +1176,54 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(again?.status,"failed");
     assert.equal(mock.turns.length,3);
     assert.equal(again?.sandboxes_total,1);
+  });
+
+  it("rejects a stale Codex selection before starting any paid work", async () => {
+    mock.reset();
+    const duo = createApp({config:loadConfig({B3IQ_API_URL:mockUrl}), db, engine});
+    const roster = await (await duo.request("/api/strategies")).json() as {harnesses: {label:string}[]};
+    assert.deepEqual(roster.harnesses.map(h => h.label), ["OpenCode", "Claude Code"]);
+    const reply = await duo.request("/api/races", { method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify({solver:"harness",preset_id:"token-bucket-race",fork_count:3}) });
+    assert.equal(reply.status,400);
+    assert.match(await reply.text(), /Codex is unavailable/);
+    assert.equal(mock.state.createAttemptCount,0);
+    assert.equal(mock.turns.length,0);
+  });
+
+  it("keeps clock issues distinct from locks and recognizes real briefs", () => {
+    assert.equal(repairGoals("clock skew"), "Guard against clock rewind");
+    assert.equal(repairGoals("minimize the diff"), "Minimize changed lines");
+    assert.equal(repairGoals("ORDER BY"), "Apply correct ordering and limits");
+    assert.match(repairGoals("locking"), /atomic/);
+  });
+
+  it("claims the first tested fix before slow teardown and retries an unconfirmed release", async () => {
+    mock.reset();
+    mock.policy.failure = "slow-cleanup";
+    const reply = await managed();
+    const race = await engine.waitForRace((await reply.json() as {race:RaceRecord}).race.id);
+    assert.ok(race);
+    assert.equal(race.winner_strategy, "OpenCode");
+    assert.equal(race.lanes[1].status, "passed");
+    assert.equal(race.lanes.filter(l => l.is_winner).length,1);
+    assert.ok(race.lanes[0].total_ms! < race.lanes[1].total_ms!);
+    const first = mock.state.deletedSandboxes[0];
+    assert.equal(mock.state.deletedSandboxes.filter(id => id === first).length,2);
+    assert.equal(race.sandboxes_total,4);
+    assert.equal(race.sandboxes_cleaned,4);
+    assert.equal(engine.activeSandboxCount,0);
+  });
+
+  it("counts model calls and failed tools without including arguments or unknown names", async () => {
+    mock.reset();
+    const notes: string[] = [];
+    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "log", "test", note => notes.push(note), new AbortController().signal);
+    assert.ok(notes.includes("Read requested"));
+    assert.ok(notes.includes("Read failed"));
+    assert.ok(notes.includes("Tool requested"));
+    assert.match(notes.join(" "), /Model calls · 1.*Tools requested · 2.*Failed tools · 1/);
+    assert.doesNotMatch(notes.join(" "), /PRIVATE_FAILURE/);
   });
 
   it("cancels only the active managed turn after a lane abort", async () => {
@@ -1158,7 +1255,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       if (problem === "turn") {
         assert.match(done!.lanes[2].error_message!,/tool type.*turn_failed.*HTTP 400/);
         const codex = [...mock.agents.values()].find(a => String(a.name).includes("codex"));
-        assert.deepEqual((codex!.harness as Record<string,unknown>).settings,{codex:{web_search:"disabled"}});
+        assert.deepEqual((codex!.harness as Record<string,unknown>).settings,{codex:{web_search:"disabled",features:{multi_agent:false}}});
       }
       if (problem !== "missing") assert.equal(mock.state.execCalls.length,0);
       else assert.equal(mock.state.execCalls.length,3);

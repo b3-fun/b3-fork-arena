@@ -1,3 +1,4 @@
+import { readSuiteResult, suiteSize } from "../src/strategies.ts";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
@@ -29,7 +30,9 @@ async function race(page, spec, report) {
     return;
   }
   if (!report.demo) await page.locator(`[data-solver="${spec.solver}"]`).click();
-  await page.click('[data-fork-count="2"]');
+  const duo = page.locator('[data-fork-count="2"]');
+  if (await duo.isVisible()) await duo.click();
+  else if (!managed || await duo.getAttribute("aria-pressed") !== "true") throw new Error("Unable to select two lanes");
   if (managed) {
     await page.locator(`[data-preset-id="${spec.preset_id}"]`).click();
   } else {
@@ -72,26 +75,26 @@ async function race(page, spec, report) {
   if (!current || current.cleanup_ms == null) throw new Error("Missing terminal race receipt");
   const lanes = current.lanes;
   const winner = lanes.find(l => l.is_winner);
-  const python = current.language === "python";
-  const expected = current.test_code.match(python ? /^\s*def test_/gm : /^test\(/gm)?.length || 0;
-  function receipt(lane) {
-    const output = lane.stdout+"\n"+lane.stderr;
-    // The lane can contain the first failure and a retry. Use the last report.
-    const last = re => [...output.matchAll(re)].at(-1)?.[1];
-    const executed = Number(last(python ? /^Ran (\d+) tests?\b/gm : /^[#ℹ]\s+pass\s+(\d+)/gm) || 0);
-    const success = python ? /^OK\s*$/m.test(output) : last(/^[#ℹ]\s+fail\s+(\d+)/gm)==="0";
-    return {reportedCount:executed,complete:Boolean(expected && executed===expected && success)};
-  }
+  const expected = suiteSize(current.language, current.test_code);
+  const receipts = new Map(lanes.map(l => [
+    l, readSuiteResult(current.language, expected, l.stdout + "\n" + l.stderr),
+  ]));
+  const receipt = lane => receipts.get(lane);
   const passed = lanes.filter(l => l.status==="passed" && l.exit_code===0 && l.diff_additions+l.diff_deletions>0 && receipt(l).complete);
   const verified = winner && winner.id===current.winner_lane_id && passed.includes(winner) && lanes.filter(l=>l.is_winner).length===1;
   const demo = current.demo_mode || current.fork_mode === "demo";
   const fallback = current.fork_fallback_reason || (["sequential_reuse","parallel_create"].includes(current.fork_mode) ? current.fork_mode : null);
-  const competed = lanes.every(l=>l.exit_code!=null && l.diff_additions+l.diff_deletions>0);
+  const submitted = lanes.filter(l => l.exit_code != null && l.diff_additions + l.diff_deletions > 0);
+  const competed = lanes.length === 2 && submitted.length === lanes.length && lanes.every(l =>
+    receipt(l).covered && (l.exit_code === 0 && passed.includes(l) ||
+      l.exit_code === 1 && l.status === "failed" && receipt(l).failedCount > 0 && /^Tests exited with code 1$/.test(l.error_message)));
+  const cleanupComplete = current.sandboxes_total > 0 && current.sandboxes_total === current.sandboxes_cleaned;
   const identity = current.solver === spec.solver && lanes.length===2 && (managed
     ? current.preset_id===spec.preset_id && lanes.map(l=>l.strategy_id).join(",")==="harness:opencode,harness:claude-code"
     : current.source_code===spec.source_code && current.test_code===spec.test_code && current.language===spec.language);
   Object.assign(report,{
-    status:current.status, demo, fallback, expected, competed, mode:current.fork_mode, identity,
+    status:current.status, demo, fallback, expected, submitted:submitted.length, competed, cleanupComplete,
+    mode:current.fork_mode, identity,
     appliedBrief:current.brief, elapsedMs:Date.now()-started,
     bootMs:current.boot_ms, forkMs:current.fork_ms, winnerMs:current.winner_total_ms,
     cleanupMs:current.cleanup_ms, vms:current.sandboxes_total,released:current.sandboxes_cleaned,
@@ -106,9 +109,16 @@ async function race(page, spec, report) {
   await page.waitForSelector("#btn-new-race:visible",{timeout:12_000});
   report.summary = await page.innerText("#suite-outcome");
   report.uiWinner = await page.innerText("#kpi-winner-name");
-  report.pass = Boolean(!demo && identity && (!managed || competed) && verified && report.errors.length===0 && current.status==="completed" && report.uiWinner===report.winner);
-  if (!demo && !report.pass && !report.feedback) report.feedback = !identity ? "Input mismatch" : managed && !competed ? "Missing second harness result" : !verified ? "Winner lacks complete test evidence" : "Browser error or winner mismatch";
-  report.score = demo ? null : report.pass ? 1 : 0;
+  report.verifiedFix = Boolean(!demo && identity && verified && current.status === "completed");
+  report.fixScore = demo ? null : Number(report.verifiedFix);
+  report.comparisonScore = demo ? null : Number(identity && competed);
+  report.pass = Boolean(report.verifiedFix && competed && cleanupComplete &&
+    report.errors.length === 0 && report.uiWinner === report.winner);
+  if (!demo && !report.pass && !report.feedback) {
+    report.feedback = !identity ? "Input mismatch" : !competed ? "Incomplete lane comparison"
+      : !cleanupComplete ? "Unconfirmed VM cleanup" : !verified ? "Missing passing test evidence" : "Browser error or first pass mismatch";
+  }
+  report.score = demo ? null : Number(report.pass);
   await page.waitForTimeout(250);
   const collapse = page.locator('button[aria-label="Collapse activity"]:visible').first();
   if(await collapse.count()) await collapse.click({timeout:2000}).catch(()=>{});
@@ -121,7 +131,7 @@ try {
     const page=await browser.newPage({viewport:{width:1400,height:1040}});
     page.setDefaultTimeout(10_000);
     const report = {case:i+1,startedAt:new Date().toISOString(),solver:spec.solver,challenge:spec.title || spec.preset_id,
-      brief:spec.brief,pass:false,score:0,errors:[],screenshot:String(i+1).padStart(2,"0")+".png"};
+      brief:spec.brief,pass:false,score:0,fixScore:0,comparisonScore:0,errors:[],screenshot:String(i+1).padStart(2,"0")+".png"};
     page.on("pageerror", e => report.errors.push(e.message.slice(0,140)));
     try {
       await race(page,spec,report);
@@ -129,9 +139,13 @@ try {
       report.status ||= "error";
       report.errors.push(e.message.slice(0,250));
     }
-    if (report.demo) report.score=null;
+    if (report.demo) report.score = report.fixScore = report.comparisonScore = null;
     await page.screenshot({path:resolve(out,report.screenshot)}).catch(()=>report.errors.push("Screenshot failed"));
     await page.close();
+    if (report.errors.length) {
+      report.pass = false;
+      if (!report.demo) report.score = 0;
+    }
     appendFileSync(resolve(out,"results.jsonl"),JSON.stringify(report)+"\n");
     console.log(report.case,report.id || "-",report.status,report.uiWinner || "-",report.score);
     throttled = report.http===429 || /(?:429|rate.limit|capacity limit|concurrency.limit)/i.test(JSON.stringify([report.feedback,report.lanes])) ? throttled+1 : 0;

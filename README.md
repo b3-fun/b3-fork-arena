@@ -25,11 +25,11 @@
 
 ## Compare fixes
 
-1. Choose **Harnesses** for OpenCode vs Claude Code. **+ Codex** adds a third, experimental lane that may stop before testing. Pick a built-in challenge and describe your repair goals. Review which goals matched before starting.
+1. Choose **Harnesses** for OpenCode vs Claude Code. Pick a built-in challenge and describe your repair goals. Review which goals matched before starting.
 2. For your own Python or JavaScript regression, select **Strategies** and **Edit code**. Compare two, three or five approaches using one model. Each strategy can retry once.
-3. Start the race. The first passing fix wins. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
+3. Start the race. The timer records the first passing fix before its test VM is released. A partial race means a lane timed out or returned no result. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 
-Each managed lane starts with a built-in challenge and recognized goals. A failing check can trigger one repair with the previous patch and test trace if at least 20 seconds remain in the 130-second lane budget. Each turn has its own conversation. Passing lanes and setup failures stop immediately. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
+Each managed lane starts with a built-in challenge and recognized goals. A failing check can trigger one repair with the current candidate, unchanged suite and bounded excerpts from both test output streams if at least 20 seconds remain in the 130-second lane budget. Each turn has its own conversation. Passing lanes and setup failures stop immediately. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
 
 ## Run locally
 
@@ -45,7 +45,7 @@ Open [localhost:8000](http://127.0.0.1:8000). **Simulate** generates sample patc
 
 ## Run live
 
-Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference, sandbox and agent access. Live harnesses require `agents:read`, `agents:write`, `agents:run` and permission to grant `infer:run` on a tool-capable model. Each enabled harness uses a reusable managed agent and instance with a 120-second turn limit. Existing agents with mismatched settings are rejected. Test VMs are separate from these instances.
+Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference, sandbox and agent access. Live harnesses require `agents:read`, `agents:write`, `agents:run` and permission to grant `infer:run` on a tool-capable model. On nodes verified to accept Codex Responses requests including `client_metadata`, set `FORK_ARENA_CODEX=1` to offer the experimental third lane. Other nodes show only the pair and reject three-agent launches before allocating a VM. Each enabled harness uses a reusable managed agent and instance with a 120-second turn limit. Existing agents with mismatched settings are rejected. Test VMs are separate from these instances.
 
 The service seeds a base microVM with the source and tests, then requests copy-on-write forks to test candidate patches. `B3IQ_MODEL` defaults to `b3os/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
 
@@ -62,7 +62,7 @@ For a local live run, unset `DEMO_MODE`, configure `B3IQ_API_URL` and supply `B3
 | Python | `solution.py` | `python3 -m unittest -v test_solution.py` |
 | JavaScript | `solution.mjs` | `node --test test_solution.mjs` |
 
-Fetch the built-in challenges and strategies with `GET /api/presets` and `GET /api/strategies`. Start a run with `POST /api/races` and follow `GET /api/races/:id/stream`. Set `solver` to `harness` with `preset_id`, `fork_count` of 2 or 3 and an optional `brief`. Omitting `solver` keeps the strategy API.
+Fetch the built-in challenges and strategies with `GET /api/presets` and `GET /api/strategies`. Start a run with `POST /api/races` and follow `GET /api/races/:id/stream`. Set `solver` to `harness` with `preset_id`, `fork_count` of 2 (or 3 when Codex is enabled) and an optional `brief`. Omitting `solver` keeps the strategy API.
 
 [Run the 20-case browser benchmark](./benchmarks/README.md) to capture screenshots, test outcomes and timings.
 

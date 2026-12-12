@@ -12,14 +12,14 @@ export const RACERS = [
 // Untrusted briefs never reach a managed instance. Translate them to a small
 // vocabulary of repair constraints, also shown to the user before launch.
 export const GOALS = [
-  ["minimal|small|surgical|fewest|tiny|least|narrow", "Minimize changed lines"],
-  ["api|public|signature|interface|compatib|exports", "Preserve the public API"],
+  ["minimi[sz]|minimal|small|surgical|fewest|tiny|least|narrow", "Minimize changed lines"],
+  ["\\bapi\\b|public|signature|interface|compatib|exports", "Preserve the public API"],
   ["fast|speed|performance|efficient|optim|latency|complexity|scal|large", "Remove performance bottlenecks"],
   ["memory|allocat|space|overhead", "Limit memory allocations"],
   ["readab|clean|refactor|simpl|maintain", "Favor readable helpers"],
   ["comment|explain|document", "Explain invariants with short code comments"],
   ["validat|invalid|malformed|errors?|reject|exception", "Validate bad inputs explicitly"],
-  ["concurr|thread|lock|atomic|parallel|race|burst", "Enforce atomic updates and concurrency limits"],
+  ["concurr|thread|\\blocks?\\b|\\blocking\\b|atomic|parallel|\\brace\\b|burst", "Enforce atomic updates and concurrency limits"],
   ["skew|clock|rewind|monotonic|backward", "Guard against clock rewind"],
   ["capacity|clamp|refill|oversub|tokens?", "Clamp refills and enforce capacity"],
   ["rollover|leap|calendar|dates?|years?", "Check leap days and year rollover"],
@@ -28,7 +28,7 @@ export const GOALS = [
   ["edge|boundar|corner|empty|touch|zero", "Handle empty input and touching boundaries"],
   ["binary|bisect|log n|dynamic programming|overlap|optimal", "Use binary search and dynamic programming for intervals"],
   ["null|three.valued|unknown truth", "Preserve SQL three-valued logic"],
-  ["sort|order by|offset|pag(in|e)|limit", "Apply correct ordering and limits"],
+  ["sort|order(?:ing|ed|\\s+by)|offset|pag(in|e)|limit", "Apply correct ordering and limits"],
   ["precedence|binding|parenthes|pars", "Respect operator precedence and parentheses"],
   ["mutat|immutable|side effect", "Avoid mutating inputs"],
   ["retries|retry|transient|flaky", "Retry transient failures within the allowed budget"],
@@ -95,7 +95,9 @@ function turnFailure(type: string, payload: Obj): string {
   const detail = String(error.detail ?? error.message ?? "").slice(0,1500);
   const status = String(error.upstream_status ?? error.status ?? detail.match(/(?:status|http|response)\D{0,8}([45]\d\d)\b/i)?.[1] ?? "");
   const known = Object.hasOwn(reasons,code);
-  const reason = /tools run on OpenAI|use function tools|deferred tool loading|defer_loading/i.test(detail)
+  const reason = /client_metadata/i.test(detail) && /unsupported_parameter|not supported/i.test(detail)
+    ? "This node cannot accept Codex client metadata"
+    : /tools run on OpenAI|use function tools|deferred tool loading|defer_loading/i.test(detail)
     ? "The model endpoint rejected a tool type"
     : /unsupported_parameter|not supported on this machine/i.test(detail) ? reasons.unsupported_parameter
     : /context_length_exceeded/.test(detail) ? reasons.context_length_exceeded
@@ -108,11 +110,18 @@ function turnFailure(type: string, payload: Obj): string {
   return `${reason} (${tag}). Try Strategies.`;
 }
 
+// Never publish a free-form tool name, arguments, output or native payload.
+const publicTools = new Set([
+  "Read", "Write", "Edit", "Glob", "Grep", "Bash", "ExitPlanMode", "ToolSearch",
+  "read", "write", "edit", "glob", "grep", "bash", "shell", "apply_patch",
+]);
+
 async function readTurn(response: Response, log: Log, onReceipt: (id:string) => void): Promise<string> {
   if (!response.body) throw new Error("Empty harness response");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let bytes = 0, buffer = "", chunks = "", result = "", terminal = false, noticesSent = 0;
+  let calls = 0, tools = 0, failed = 0;
   function frame(raw: string) {
     const lines = raw.split(/\r?\n/);
     const data = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
@@ -130,7 +139,21 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
     }
     const type = String(event.type ?? outer);
     const value = object(event.data ?? event);
-    if (Object.hasOwn(notices, type) && noticesSent++ < 24) log(notices[type]);
+    if (Object.hasOwn(notices, type)) {
+      let note = notices[type];
+      if (type === "harness.tool.requested" || type === "harness.tool.completed") {
+        const tool = typeof value.tool === "string" && publicTools.has(value.tool) ? value.tool : "Tool";
+        if (type === "harness.tool.requested") {
+          tools++;
+          note = tool + " requested";
+        } else {
+          if (value.ok === false) failed++;
+          note = tool + (value.ok === false ? " failed" : " finished");
+        }
+      }
+      if (type === "harness.model.completed") note = `Model call ${++calls} completed`;
+      if (noticesSent++ < 24 || type === "harness.turn.completed") log(note);
+    }
     if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
       const message = turnFailure(type, value);
       log(message);
@@ -158,6 +181,7 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
     if (!terminal) throw new Error("Harness stream ended without a completion receipt");
     return result || chunks;
   } finally {
+    if (calls || tools) log(`Model calls · ${calls}  /  Tools requested · ${tools}  /  Failed tools · ${failed}`);
     await reader.cancel().catch(() => {});
   }
 }
@@ -177,7 +201,7 @@ export async function runHarness(
       auth: { default: "default", profiles: { default: { type:"node", model:config.model } } },
       mcp: { b3os: null },
       // The node accepts only function tools on its Responses endpoint.
-      ...(kind === "codex" ? {settings: {codex: {web_search: "disabled"}}} : {}),
+      ...(kind === "codex" ? {settings: {codex: {web_search: "disabled", features: {multi_agent: false}}}} : {}),
       ...(kind !== "opencode" ? {skills: { b3os: null }} : {}),
     },
     egress: { mode:"deny" },
@@ -230,7 +254,10 @@ export async function runHarness(
     log("Agent created");
   }
   log("Submitting coding task");
-  let res = (await request("Turn", path+"/instances/puzzles/messages", { text:task, conversation:race }))!;
+  // Plan-mode CLIs otherwise try to open the fixture in their empty workspace.
+  // Both lanes get the same text. Only the test VM receives files to execute.
+  const inlineTask = task + "\n\nThis is a text-only answer for a separate grader. The workspace is empty by design. There is nothing to inspect, edit, execute or plan here. Stay in read-only mode. Reply directly in chat, starting with the fenced code block.";
+  let res = (await request("Turn", path+"/instances/puzzles/messages", { text:inlineTask, conversation:race }))!;
   let session = "";
   let content = "";
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {

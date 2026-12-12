@@ -473,6 +473,13 @@ test("AND binds tighter than OR, parentheses and NOT work", () => {
     [1, 2, 3],
   );
 
+  // A left-to-right evaluator would discard the second core row here.
+  const precedence = executeQuery(ROWS, {
+    where: "team = 'core' OR team = 'infra' AND score > 50",
+    orderBy: [{ column: "id", direction: "ASC" }],
+  });
+  assert.deepEqual(precedence.map((r) => r.id), [1, 2]);
+
   const grouped = executeQuery(ROWS, {
     where: "(team = 'core' OR team = 'ml') AND NOT (score = 20)",
     orderBy: [{ column: "id", direction: "ASC" }],

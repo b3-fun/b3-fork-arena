@@ -15,6 +15,7 @@ export interface AppConfig {
   execTimeoutMs: number;
   inferTimeoutMs: number;
   demoMode: boolean;
+  enableCodex: boolean;
   selfSandboxId: string | null;
 }
 
@@ -71,6 +72,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     execTimeoutMs: parsePositiveInt(env.EXEC_TIMEOUT_MS, 25_000),
     inferTimeoutMs: parsePositiveInt(env.INFER_TIMEOUT_MS, 90_000),
     demoMode: demoFlag,
+    enableCodex: env.FORK_ARENA_CODEX === "1",
     selfSandboxId: env.B3IQ_SANDBOX_ID?.trim() || env.B3OS_SANDBOX_ID?.trim() || null,
   };
 }
