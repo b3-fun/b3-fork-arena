@@ -1349,7 +1349,6 @@ dialog.arena-dialog::backdrop {
 #brief-row[hidden],#solver-switch[hidden],[data-fork-count][hidden] { display:none !important; }
 #brief-row[hidden] + .deck-launch-group { margin-left:auto; }
 #suite-brief { margin:0 0 10px; }
-.managed .attempts { display:flex; justify-content:center; }
 .managed .compare-row { min-height:68px; }
 .managed .lane-num { display:grid; place-items:center; width:30px; height:30px; border-radius:9px; background:var(--app-nav-selected); color:var(--app-ptext); }
 .managed .is-winner .lane-num { color:white; background:var(--hp4-accent); }
@@ -1362,8 +1361,6 @@ dialog.arena-dialog::backdrop {
 }
 @media(max-width:880px) {
   .managed .compare-row .attempts { justify-content:flex-start; }
-  .managed .compare-row .attempts::before { content:"Checks"; }
-  .managed .compare-row .attempts .attempt:last-child::before { content:none; }
   .managed .compare-row { min-height:114px; }
   .managed .compare-row > :last-child { grid-column:2; }
   .managed .lane-label { gap:8px; }

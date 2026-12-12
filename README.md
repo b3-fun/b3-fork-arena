@@ -29,7 +29,7 @@
 2. For your own Python or JavaScript regression, select **Strategies** and **Edit code**. Compare two, three or five approaches using one model. Each strategy can retry once.
 3. Start the race. The first passing fix wins. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 
-Harnesses get one read-only turn each. Only the built-in challenge and recognized goals reach them. A fresh conversation per race keeps examples separate. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
+Each managed lane starts with a built-in challenge and recognized goals. A failing check can trigger one repair with the previous patch and test trace if at least 20 seconds remain in the 130-second lane budget. Each turn has its own conversation. Passing lanes and setup failures stop immediately. If setup fails, inspect the lane log and switch to Strategies to run a separate race.
 
 ## Run locally
 

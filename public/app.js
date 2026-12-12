@@ -328,7 +328,7 @@ function updateBrief() {
   document.getElementById("brief-row").hidden = state.demoMode;
   document.getElementById("race-cost").textContent = state.demoMode ? "Offline"
     : managed && count === 3 ? "Uses credits · Experimental Codex may stop before tests."
-    : managed ? "Uses credits · One turn each" : "Uses credits · One retry per lane";
+    : managed ? "Uses credits · One retry on failing checks" : "Uses credits · One retry per lane";
 }
 
 function syncLaunchControls() {
@@ -632,7 +632,7 @@ function comparisonAxis(scale, managed = false) {
     `<span>${n ? formatMs(scale * n / 4) : "0"}</span>`
   ).join("");
   return `<div class="comparison-axis" aria-hidden="true">
-    <span>${managed ? "Harness" : "Strategy"}</span><span class="attempts">${managed ? "Checks" : "<span>First</span><span>Retry</span>"}</span><div>${ticks}</div><span>Time</span><span>Result</span>
+    <span>${managed ? "Harness" : "Strategy"}</span><span class="attempts"><span>First</span><span>Retry</span></span><div>${ticks}</div><span>Time</span><span>Result</span>
   </div>`;
 }
 
@@ -658,7 +658,7 @@ function renderLineup() {
       return `<path d="${d}"/><path class="pulse" d="${d}"/>`;
     }).join("")}</svg>`;
   document.getElementById("pit-heading").textContent = "Starting grid";
-  els.pitRaceTitle.textContent = "One turn per agent";
+  els.pitRaceTitle.textContent = "One retry on failing checks";
   document.getElementById("race-preview").textContent = "Preview a strategy race";
   els.laneGrid.innerHTML = `<div class="start-grid">
     <button type="button" data-see="source">${ICON_DIFF_12}<b>${escapeHtml(preset.source_filename)}</b><small>View source</small></button>
@@ -1258,7 +1258,7 @@ function renderLaneCardHtml(lane, race, scale, expanded) {
               aria-controls="diff-section" aria-pressed="false" ${hasPatch ? "" : "disabled"}>
         <span class="lane-label"><span class="lane-num">0${lane.lane_index + 1}</span><span>${escapeHtml(lane.strategy_label)}${managed ? `<small data-progress>${escapeHtml(laneDetail(lane))}</small>` : ""}</span></span>
         <span class="attempts">
-          ${attemptCell(first, "First")}${managed ? "" : attemptCell(retry, "Retry")}
+          ${attemptCell(first, "First")}${attemptCell(retry, "Retry")}
         </span>
         <span class="track" aria-hidden="true"><span style="width:${width}%"></span></span>
         <span class="time" data-lane-elapsed="${id}">${escapeHtml(elapsedVal)}</span>
@@ -1587,6 +1587,7 @@ function stopFallbackPolling() {
 // A snapshot, a progress event and a poll can all report the same transition.
 let raceObserver;
 function laneDetail(lane) {
+  if (lane.status === "passed" && lane.attempt > 1) return "Passed on retry";
   if (lane.status === "passed") return lane.is_winner ? "First verified pass" : "Tests passed";
   if (lane.status === "failed") {
     const http = /HTTP (\d{3})/.exec(lane.error_message || "");
@@ -1648,7 +1649,7 @@ function observeRace(id, run) {
     race.lanes.forEach((lane, i) => {
       const label = managed ? lane.strategy_label : `Lane ${i + 1}`;
       if (managed) for (const entry of lane.logs || []) {
-        if (entry.stream === "harness") once(i + entry.text, label, entry.text, /Try Strategies/.test(entry.text) ? "error" : "info");
+        if (entry.stream === "harness") once(i + entry.ts + entry.text, label, entry.text, /Try Strategies/.test(entry.text) ? "error" : "info");
       }
       if (lane.status === "retrying") once("retry" + i, label, "Retrying after a failed test", "warning");
       if (lane.status !== "passed" && lane.status !== "failed") return;

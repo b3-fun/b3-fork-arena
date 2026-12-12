@@ -108,7 +108,7 @@ function turnFailure(type: string, payload: Obj): string {
   return `${reason} (${tag}). Try Strategies.`;
 }
 
-async function readTurn(response: Response, log: Log): Promise<string> {
+async function readTurn(response: Response, log: Log, onReceipt: (id:string) => void): Promise<string> {
   if (!response.body) throw new Error("Empty harness response");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -120,6 +120,8 @@ async function readTurn(response: Response, log: Log): Promise<string> {
     let envelope: Obj;
     try { envelope = object(JSON.parse(data)); }
     catch { throw new Error("Malformed event in the harness stream"); }
+    // Only the gateway envelope can identify the active session.
+    if (typeof envelope.job_id === "string" && /^ses_[\w-]+$/.test(envelope.job_id)) onReceipt(envelope.job_id);
     const outer = String(envelope.type ?? lines.find(l => l.startsWith("event:"))?.slice(6).trim());
     let event = envelope;
     if (outer === "session.output") {
@@ -185,7 +187,7 @@ export async function runHarness(
   const revision = createHash("sha256").update(JSON.stringify(definition)).digest("hex").slice(0,10);
   const name = `fork-arena-${kind}-${revision}`;
   const path = "/v1/agents/"+name;
-  const request = async (action: string, endpoint: string, data?: object) => {
+  const request = async (action: string, endpoint: string, data?: object, requestSignal = signal) => {
     const headers: Record<string,string> = {accept: endpoint.endsWith("/messages") || endpoint.endsWith("/events") ? "text/event-stream" : "application/json"};
     if (config.b3iqApiKey) headers.authorization = "Bearer "+config.b3iqApiKey;
     if (data) {
@@ -194,7 +196,7 @@ export async function runHarness(
     }
     const res = await fetch(config.b3iqApiUrl+endpoint, {
       method:data ? "POST" : "GET", headers, body:data ? JSON.stringify(data) : undefined,
-      signal, redirect:"error",
+      signal:requestSignal, redirect:"error",
     });
     if (!res.ok) {
       const err = object(await res.json().catch(() => null));
@@ -229,17 +231,33 @@ export async function runHarness(
   }
   log("Submitting coding task");
   let res = (await request("Turn", path+"/instances/puzzles/messages", { text:task, conversation:race }))!;
+  let session = "";
   let content = "";
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {
     const receipt = object(await res.json().catch(() => null));
     if (receipt.status === "queued" || receipt.status === "running" || res.status === 202) {
       if (typeof receipt.id !== "string" || !/^ses_[\w-]+$/.test(receipt.id)) throw new Error("Missing session receipt");
+      session = receipt.id;
       res = (await request("Session events", "/v1/agents/sessions/"+receipt.id+"/events"))!;
     } else if (receipt.status === "succeeded" || receipt.status === "completed") {
       content = text(receipt.result);
     } else throw new Error(turnFailure(receipt.status === "canceled" ? "job.canceled" : "job.failed", receipt));
   }
-  if (res.headers.get("content-type")?.includes("text/event-stream")) content = await readTurn(res,log);
+  if (res.headers.get("content-type")?.includes("text/event-stream")) {
+    try {
+      content = await readTurn(res,log,id => { session ||= id; });
+    } catch (err) {
+      if (signal.aborted && session) {
+        // Disconnecting a stream alone may leave its managed turn running.
+        try {
+          const cancel = await request("Cancel", "/v1/agents/sessions/"+session+"/cancel", {}, AbortSignal.timeout(1500));
+          await cancel?.body?.cancel();
+          log("Cancellation requested");
+        } catch { log("Cancellation unconfirmed. The managed turn has a 120s limit."); }
+      }
+      throw err;
+    }
+  }
   if (!content.trim() || content.length > 48_000) throw new Error("No usable harness candidate within the size limit");
   return {content, duration_ms: Math.round(performance.now()-start), model:config.model, prompt_tokens:null, completion_tokens:null};
 }

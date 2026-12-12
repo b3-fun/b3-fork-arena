@@ -15,7 +15,7 @@ import {
   parseRetryAfterMs,
   parseServerTiming,
 } from "../src/b3iq.ts";
-import { repairGoals } from "../src/harness.ts";
+import { repairGoals, runHarness } from "../src/harness.ts";
 import { loadConfig, sanitizeApiKey } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
 import { createUnifiedDiff } from "../src/diff.ts";
@@ -70,7 +70,7 @@ function createMockB3IQServer() {
   };
 
   const agents = new Map<string, Record<string, unknown>>();
-  const turns: {name:string;task:string}[] = [];
+  const turns: {name:string;task:string;conversation:string;key:unknown}[] = [];
   const policy = { failure: "" };
   const reset = () => {
     agents.clear();
@@ -127,9 +127,11 @@ function createMockB3IQServer() {
         res.writeHead(201, {"content-type":"application/json"}).end(JSON.stringify(agent));
         return;
       }
+      if (pathname.endsWith("/cancel")) { res.writeHead(200).end("{}"); return; }
       if (pathname.endsWith("/messages")) {
-        turns.push({name,task:JSON.parse(await readBody(req)).text});
-        if (name.includes("claude-code")) {
+        const body = JSON.parse(await readBody(req));
+        turns.push({name,task:body.text,conversation:body.conversation,key:req.headers["idempotency-key"]});
+        if (name.includes("claude-code") && body.conversation.endsWith("_1") && policy.failure !== "missing") {
           res.writeHead(202,{"content-type":"application/json"}).end(JSON.stringify({status:"queued",id:"ses_claude"}));return;
         }
       }
@@ -137,7 +139,7 @@ function createMockB3IQServer() {
       const source = fail ? "# INTENTIONAL_FAIL_ATTEMPT_1\ndef skipped(): pass" :
         (policy.failure === "missing" ? "# EMPTY_REPORT\n" : "") + DEMO_REFERENCE_SOLUTIONS["token-bucket-race"];
       res.writeHead(200,{"content-type":"text/event-stream"});
-      res.write("event: session.output\r\ndata: "+JSON.stringify({data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
+      res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
       await new Promise(r => setTimeout(r,fail ? 50 : 15));
       if (policy.failure === "turn") {
         const error = {code:"turn_failed",detail:"unexpected status 400: use function tools PRIVATE_FAILURE"};
@@ -1089,19 +1091,27 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(done.solver,"harness");
     assert.equal(done.status,"completed");
     assert.equal(done.winner_strategy,"OpenCode");
-    assert.equal(done.lanes[1].status,"failed");
+    assert.equal(done.lanes[1].status,"passed");
+    assert.deepEqual(done.lanes.map(l=>l.attempt),[1,2]);
+    assert.ok(done.lanes[1].logs.some(log=>log.stream==="retry"));
+    const repair = mock.turns.filter(t => t.name.includes("claude-code"));
+    assert.equal(repair.length,2);
+    assert.notEqual(repair[0].key,repair[1].key);
+    assert.notEqual(repair[0].conversation,repair[1].conversation);
+    assert.match(repair[1].task,/AssertionError: expected 20 got 24/);
+    assert.match(repair[1].task,/INTENTIONAL_FAIL_ATTEMPT_1/);
     assert.deepEqual(done.lanes.map(l => l.strategy_label), ["OpenCode","Claude Code"]);
-    assert.equal(done.lanes[0].max_attempts,1);
+    assert.equal(done.lanes[0].max_attempts,2);
     assert.match(done.lanes[0].diff_text!,/^--- a\/solution.py/);
-    assert.equal(mock.turns.length,2);
+    assert.equal(mock.turns.length,3);
     assert.equal(mock.turns[0].task,mock.turns[1].task);
     assert.match(mock.turns[0].task,/Guard against clock rewind/);
     assert.doesNotMatch(JSON.stringify(done),/Untrusted extra text/);
     assert.doesNotMatch(mock.turns[0].task,/Untrusted extra text/);
     assert.equal(mock.state.inferCalls.length,0);
-    assert.equal(mock.state.execCalls.length,2);
+    assert.equal(mock.state.execCalls.length,3);
     assert.deepEqual(mock.state.execCalls[0].cmd,mock.state.execCalls[1].cmd);
-    assert.equal(done.sandboxes_cleaned,3);
+    assert.equal(done.sandboxes_cleaned,4);
     for (const agent of mock.agents.values()) {
       assert.deepEqual(agent.api,{scopes:["infer:run"]});
       assert.deepEqual(agent.egress,{mode:"deny"});
@@ -1115,8 +1125,18 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     const blocked = await managed();
     const again = await engine.waitForRace((await blocked.json() as {race:RaceRecord}).race.id);
     assert.equal(again?.status,"failed");
-    assert.equal(mock.turns.length,2);
+    assert.equal(mock.turns.length,3);
     assert.equal(again?.sandboxes_total,1);
+  });
+
+  it("cancels only the active managed turn after a lane abort", async () => {
+    mock.reset();
+    const controller = new AbortController();
+    await assert.rejects(runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "current", "test", note => {
+      if (note === "Reading challenge") controller.abort();
+    },controller.signal));
+    assert.ok(mock.state.authHeadersSeen.some(row => row.pathname === "/v1/agents/sessions/ses_current/cancel"));
+    assert.equal(mock.turns.length,1);
   });
 
   it("rejects unattended code, unavailable grants, truncated sessions and exit 0 without tests", async () => {
@@ -1134,6 +1154,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       assert.equal(done?.winner_lane_id,null);
       assert.doesNotMatch(JSON.stringify(done),/PRIVATE_FAILURE/);
       assert.equal(mock.state.inferCalls.length,0);
+      assert.equal(mock.turns.length,problem === "grant" ? 0 : 3);
       if (problem === "turn") {
         assert.match(done!.lanes[2].error_message!,/tool type.*turn_failed.*HTTP 400/);
         const codex = [...mock.agents.values()].find(a => String(a.name).includes("codex"));
