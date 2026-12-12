@@ -1268,6 +1268,7 @@ dialog.arena-dialog::backdrop {
     white-space: normal;
   }
   .deck-launch-group {
+    flex-wrap:wrap;
     justify-content: space-between;
   }
 }

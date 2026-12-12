@@ -86,11 +86,12 @@ async function race(page, spec, report) {
   const verified = winner && winner.id===current.winner_lane_id && passed.includes(winner) && lanes.filter(l=>l.is_winner).length===1;
   const demo = current.demo_mode || current.fork_mode === "demo";
   const fallback = current.fork_fallback_reason || (["sequential_reuse","parallel_create"].includes(current.fork_mode) ? current.fork_mode : null);
+  const competed = lanes.every(l=>l.exit_code!=null && l.diff_additions+l.diff_deletions>0);
   const identity = current.solver === spec.solver && lanes.length===2 && (managed
-    ? current.preset_id===spec.preset_id && lanes.every(l=>l.strategy_id.startsWith("harness:"))
+    ? current.preset_id===spec.preset_id && lanes.map(l=>l.strategy_id).join(",")==="harness:opencode,harness:claude-code"
     : current.source_code===spec.source_code && current.test_code===spec.test_code && current.language===spec.language);
   Object.assign(report,{
-    status:current.status, demo, fallback, expected, mode:current.fork_mode, identity,
+    status:current.status, demo, fallback, expected, competed, mode:current.fork_mode, identity,
     appliedBrief:current.brief, elapsedMs:Date.now()-started,
     bootMs:current.boot_ms, forkMs:current.fork_ms, winnerMs:current.winner_total_ms,
     cleanupMs:current.cleanup_ms, vms:current.sandboxes_total,released:current.sandboxes_cleaned,
@@ -105,8 +106,8 @@ async function race(page, spec, report) {
   await page.waitForSelector("#btn-new-race:visible",{timeout:12_000});
   report.summary = await page.innerText("#suite-outcome");
   report.uiWinner = await page.innerText("#kpi-winner-name");
-  report.pass = Boolean(!demo && identity && verified && report.errors.length===0 && current.status==="completed" && report.uiWinner===report.winner);
-  if (!demo && !report.pass && !report.feedback) report.feedback = !identity ? "Input mismatch" : !verified ? "Winner lacks complete test evidence" : "Browser error or winner mismatch";
+  report.pass = Boolean(!demo && identity && (!managed || competed) && verified && report.errors.length===0 && current.status==="completed" && report.uiWinner===report.winner);
+  if (!demo && !report.pass && !report.feedback) report.feedback = !identity ? "Input mismatch" : managed && !competed ? "Missing second harness result" : !verified ? "Winner lacks complete test evidence" : "Browser error or winner mismatch";
   report.score = demo ? null : report.pass ? 1 : 0;
   await page.waitForTimeout(250);
   const collapse = page.locator('button[aria-label="Collapse activity"]:visible').first();

@@ -1,6 +1,6 @@
 # Fork Arena
 
-**Which fix passes first?** Race OpenCode, Codex and optionally Claude Code on one bug. Follow their turns, compare patches and check the winning solution against the same tests.
+**Which fix passes first?** Race OpenCode and Claude Code on one bug. Follow their turns, compare patches and check the winning solution against the same tests.
 
 <p align="center">
   <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
@@ -25,7 +25,7 @@
 
 ## Compare fixes
 
-1. Choose **Harnesses** for two or three managed coding agents. Pick a built-in challenge and describe your repair goals. Review which goals matched before starting.
+1. Choose **Harnesses** for OpenCode vs Claude Code. **+ Codex** adds a third, experimental lane that may stop before testing. Pick a built-in challenge and describe your repair goals. Review which goals matched before starting.
 2. For your own Python or JavaScript regression, select **Strategies** and **Edit code**. Compare two, three or five approaches using one model. Each strategy can retry once.
 3. Start the race. The first passing fix wins. Select a lane to inspect its diff, checks and log. Export the comparison as Markdown or JSON. Review the patch and run your full suite before adopting it.
 

@@ -294,6 +294,10 @@ function chooseSolver(solver) {
     btn.setAttribute("aria-pressed", String(active));
   }
   document.querySelector('[data-fork-count="5"]').hidden = managed;
+  const third = document.querySelector('[data-fork-count="3"]');
+  third.textContent = managed ? "+ Codex" : "3";
+  third.title = managed ? "Experimental. Codex may stop before tests." : "Three strategies";
+  document.querySelector('[data-fork-count="2"]').textContent = managed ? "Duo" : "2";
   hideFormError();
   setForkCount(managed ? 2 : state.forkCount);
 }
@@ -323,6 +327,7 @@ function updateBrief() {
   els.brief.disabled = state.demoMode;
   document.getElementById("brief-row").hidden = state.demoMode;
   document.getElementById("race-cost").textContent = state.demoMode ? "Offline"
+    : managed && count === 3 ? "Uses credits · Experimental Codex may stop before tests."
     : managed ? "Uses credits · One turn each" : "Uses credits · One retry per lane";
 }
 
@@ -943,6 +948,7 @@ function parseLaneTestResults(lane, activeLines) {
 
 function formatConciseLaneError(lane, race) {
   const raw = String(lane?.error_message || race?.error_message || "").trim();
+  if (lane?.strategy_id?.startsWith("harness:") && raw) return raw;
   if (/concurrency|429|sandbox.*limit/i.test(raw) && !lane?.candidate_code) {
     return "Skipped — org sandbox concurrency limit reached";
   }
@@ -1161,7 +1167,9 @@ function renderRace(race) {
         ? "Booting base VM…"
         : race.status === "forking"
           ? `Preparing ${race.fork_count} lanes…`
-          : `Testing ${race.fork_count} strategies…`;
+          : race.solver === "harness"
+            ? `Racing ${race.fork_count} agents…`
+            : `Testing ${race.fork_count} strategies…`;
     els.raceStatusBanner.dataset.tone = "brand";
     els.raceStatusBanner.innerHTML = `<span class="b3-live-dot" aria-hidden="true"></span><span id="race-status-text">${escapeHtml(runMsg)}</span>`;
   }
@@ -1640,7 +1648,7 @@ function observeRace(id, run) {
     race.lanes.forEach((lane, i) => {
       const label = managed ? lane.strategy_label : `Lane ${i + 1}`;
       if (managed) for (const entry of lane.logs || []) {
-        if (entry.stream === "harness") once(i + entry.text, label, entry.text);
+        if (entry.stream === "harness") once(i + entry.text, label, entry.text, /Try Strategies/.test(entry.text) ? "error" : "info");
       }
       if (lane.status === "retrying") once("retry" + i, label, "Retrying after a failed test", "warning");
       if (lane.status !== "passed" && lane.status !== "failed") return;
@@ -2074,7 +2082,7 @@ function renderStats(stats) {
 function renderStrategyChart(rows) {
   if (!rows.length) {
     els.strategyChart.innerHTML =
-      '<p class="b3-label" style="margin:0">Run a race to populate per-strategy win rates and solve latencies.</p>';
+      '<p class="b3-label" style="margin:0">Run a race to compare win rates and times.</p>';
     return;
   }
 

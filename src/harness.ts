@@ -5,8 +5,8 @@ import type { SolverStrategy } from "./types.ts";
 
 export const RACERS = [
   { kind: "opencode", label: "OpenCode" },
-  { kind: "codex", label: "Codex" },
   { kind: "claude-code", label: "Claude Code" },
+  { kind: "codex", label: "Codex", experimental: true },
 ] as const;
 
 // Untrusted briefs never reach a managed instance. Translate them to a small
@@ -70,6 +70,44 @@ const notices: Record<string, string> = {
   "harness.turn.completed": "Turn completed",
 };
 
+// Turn errors can contain request fragments. Only publish a known code,
+// an HTTP status if present and a locally written reason.
+function turnFailure(type: string, payload: Obj): string {
+  const receipt = object(payload.job ?? payload.session ?? payload);
+  const error = object(receipt.error);
+  const code = String(error.code ?? "");
+  const reasons: Record<string,string> = {
+    auth_required:"Check the managed model grant",
+    limit_reached:"Usage limit reached",
+    session_timeout:"The turn timed out",
+    harness_exited:"The coding process exited",
+    turn_start_failed:"Could not start the coding turn",
+    turn_failed:"The harness returned no patch",
+    harness_error:"The managed session failed",
+    harness_prepare_failed:"Could not prepare the instance",
+    instance_lost:"The instance disconnected",
+    job_canceled:"The job was canceled",
+    unsupported_parameter:"The model endpoint refused a parameter",
+    context_length_exceeded:"The prompt exceeded the model context",
+    rate_limited:"Rate limited",
+    invalid_request:"The model endpoint rejected the request",
+  };
+  const detail = String(error.detail ?? error.message ?? "").slice(0,1500);
+  const status = String(error.upstream_status ?? error.status ?? detail.match(/(?:status|http|response)\D{0,8}([45]\d\d)\b/i)?.[1] ?? "");
+  const known = Object.hasOwn(reasons,code);
+  const reason = /tools run on OpenAI|use function tools|deferred tool loading|defer_loading/i.test(detail)
+    ? "The model endpoint rejected a tool type"
+    : /unsupported_parameter|not supported on this machine/i.test(detail) ? reasons.unsupported_parameter
+    : /context_length_exceeded/.test(detail) ? reasons.context_length_exceeded
+    : /websocket/i.test(detail) ? "The model connection failed during WebSocket setup"
+    : /rate.limit|concurrency.limit/i.test(detail) || status === "429" ? reasons.rate_limited
+    : /timeout|timed out/i.test(detail) ? reasons.session_timeout
+    : known ? reasons[code] : type === "job.canceled" || type === "harness.turn.interrupted"
+      ? "The run stopped early" : "The harness returned no patch";
+  const tag = [type,known ? code : "",/^[45]\d\d$/.test(status) ? "HTTP "+status : ""].filter(Boolean).join(" · ");
+  return `${reason} (${tag}). Try Strategies.`;
+}
+
 async function readTurn(response: Response, log: Log): Promise<string> {
   if (!response.body) throw new Error("Empty harness response");
   const reader = response.body.getReader();
@@ -79,7 +117,9 @@ async function readTurn(response: Response, log: Log): Promise<string> {
     const lines = raw.split(/\r?\n/);
     const data = lines.filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
     if (!data || data === "[DONE]") return;
-    const envelope = object(JSON.parse(data));
+    let envelope: Obj;
+    try { envelope = object(JSON.parse(data)); }
+    catch { throw new Error("Malformed event in the harness stream"); }
     const outer = String(envelope.type ?? lines.find(l => l.startsWith("event:"))?.slice(6).trim());
     let event = envelope;
     if (outer === "session.output") {
@@ -90,12 +130,14 @@ async function readTurn(response: Response, log: Log): Promise<string> {
     const value = object(event.data ?? event);
     if (Object.hasOwn(notices, type) && noticesSent++ < 24) log(notices[type]);
     if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
-      throw new Error("Harness turn failed or stopped. Try another race or switch to strategies.");
+      const message = turnFailure(type, value);
+      log(message);
+      throw new Error(message);
     }
     if (type === "harness.message") chunks += text(value);
     if (type === "harness.turn.completed") result = text(value.result) || text(value) || result;
     if (type === "job.succeeded") {
-      result = text(object(event.session).result ?? event.result) || result;
+      result = text(object(event.job ?? event.session).result ?? event.result) || result;
       terminal = true;
     }
   }
@@ -132,6 +174,8 @@ export async function runHarness(
       kind, mode: "api", permissions: "plan", instructions,
       auth: { default: "default", profiles: { default: { type:"node", model:config.model } } },
       mcp: { b3os: null },
+      // The node accepts only function tools on its Responses endpoint.
+      ...(kind === "codex" ? {settings: {codex: {web_search: "disabled"}}} : {}),
       ...(kind !== "opencode" ? {skills: { b3os: null }} : {}),
     },
     egress: { mode:"deny" },
@@ -164,7 +208,7 @@ export async function runHarness(
   log("Checking managed agent");
   const found = await request("Agent lookup",path);
   if (found) {
-    const existing = object(await found.json());
+    const existing = object(await found.json().catch(() => null));
     const meta = object(existing.metadata);
     const harness = object(existing.harness);
     const profile = object(object(object(harness.auth).profiles).default);
@@ -187,13 +231,13 @@ export async function runHarness(
   let res = (await request("Turn", path+"/instances/puzzles/messages", { text:task, conversation:race }))!;
   let content = "";
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {
-    const receipt = object(await res.json());
+    const receipt = object(await res.json().catch(() => null));
     if (receipt.status === "queued" || receipt.status === "running" || res.status === 202) {
       if (typeof receipt.id !== "string" || !/^ses_[\w-]+$/.test(receipt.id)) throw new Error("Missing session receipt");
       res = (await request("Session events", "/v1/agents/sessions/"+receipt.id+"/events"))!;
     } else if (receipt.status === "succeeded" || receipt.status === "completed") {
       content = text(receipt.result);
-    } else throw new Error("No successful harness receipt");
+    } else throw new Error(turnFailure(receipt.status === "canceled" ? "job.canceled" : "job.failed", receipt));
   }
   if (res.headers.get("content-type")?.includes("text/event-stream")) content = await readTurn(res,log);
   if (!content.trim() || content.length > 48_000) throw new Error("No usable harness candidate within the size limit");

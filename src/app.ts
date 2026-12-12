@@ -195,6 +195,7 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
 
       await new Promise<void>((resolve) => {
         let settled = false;
+        let heartbeat: ReturnType<typeof setInterval> | undefined;
         const finish = () => {
           if (settled) return;
           settled = true;
@@ -242,14 +243,13 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
           return;
         }
 
-        const heartbeat = setInterval(() => {
+        heartbeat = setInterval(() => {
           if (settled) return;
           stream.write(": ping\n\n").catch(() => finish());
         }, 12_000);
 
-        stream.onAbort(() => {
-          finish();
-        });
+        heartbeat.unref();
+        stream.onAbort(finish);
       });
     });
   });
