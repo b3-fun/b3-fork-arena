@@ -161,9 +161,10 @@
     let number = 0;
     function start(options) {
       const then = performance.now();
+      const recorded = Number.isFinite(options.recordedMs) ? Math.max(0, options.recordedMs) : null;
       const r = {
         number:++number, title:safe(options.title || "Run",80), mode: options.mode || "live", rows:[], events:[], agents:[],
-        elapsed:()=> (r.until ?? performance.now()) - then,
+        elapsed:()=> recorded ?? ((r.until ?? performance.now()) - then),
       };
       recent.unshift(r);
       if (recent.length > 10) {
@@ -174,20 +175,21 @@
       const ticker = setInterval(() => {
         if (selected === r && !root.hidden) time.textContent = seconds(r.elapsed());
       }, 200);
-      function log(tool, message, {detail = "", tone = "info"} = {}) {
+      function log(tool, message, {detail = "", tone = "info", atMs} = {}) {
         if (r.done) return;
+        const at = recorded !== null && Number.isFinite(atMs) ? Math.min(recorded, Math.max(0, atMs)) : r.elapsed();
         const details = safe(detail,480);
         const row = el(details ? "details" : "div","ba-row");
         row.dataset.tone = tone;
         const line = el(details ? "summary" : "div","ba-line");
         const title = safe(tool,35);
-        line.append(icon(glyph(title,tone)),el("span","ba-tool",title),el("span","ba-text",safe(message,185)),el("span","ba-stamp",seconds(r.elapsed())));
+        line.append(icon(glyph(title,tone)),el("span","ba-tool",title),el("span","ba-text",safe(message,185)),el("span","ba-stamp",seconds(at)));
         row.append(line);
         if (details) {
           row.append(el("div","ba-detail",details));
           row.ontoggle = () => {if(row.open){userOpen=true;pinned=false;follow.hidden=false;}};
         }
-        r.events.push({tool:title, message:safe(message,185), detail:details, at:r.elapsed(), tone});
+        r.events.push({tool:title, message:safe(message,185), detail:details, at, tone});
         if (r.events.length>160) r.events.shift();
         r.rows.push(row);
         if (r.rows.length>160) r.rows.shift().remove();

@@ -1608,7 +1608,7 @@ function laneDetail(lane) {
   return last?.text || (lane.status === "thinking" ? "Writing patch" : "Preparing");
 }
 
-function observeRace(id, run) {
+function observeRace(id, run, recordedStart = null) {
   const seen = new Set();
   let finished = false;
   function once(key, tool, text, tone = "info") {
@@ -1641,6 +1641,24 @@ function observeRace(id, run) {
       })),
       ...(demo ? {} : {vms: counts.total, released: counts.cleaned}),
     });
+    if (recordedStart !== null) {
+      // Rebuild the timeline from the selected race, even if another live stream
+      // was open. Keep code, command output and raw exceptions in the lane view.
+      const rows = race.lanes.flatMap(lane => (lane.logs || []).flatMap(entry => {
+        const atMs = Date.parse(entry.ts) - recordedStart;
+        if (!Number.isFinite(atMs)) return [];
+        if (entry.stream === "harness") return [{ atMs, lane, text: entry.text, tone: /failed|Try Strategies/i.test(entry.text) ? "warning" : "info" }];
+        if (entry.stream === "retry") return [{ atMs, lane, text: "Retrying after a failed test", tone: "warning" }];
+        if (entry.stream !== "verdict") return [];
+        const passed = lane.status === "passed";
+        return [{ atMs, lane, text: passed ? (lane.is_winner ? "First pass" : "Passed") : "Failed", tone: passed ? "success" : "warning" }];
+      }));
+      for (const { lane, text, atMs, tone } of rows.sort((a, b) => a.atMs - b.atMs)) {
+        run?.log(lane.strategy_label, text, { atMs, tone });
+      }
+      const passed = race.lanes.filter(l => l.status === "passed").length;
+      return end(`${demo ? "Simulated · " : ""}${passed}/${race.lanes.length} passed`, passed ? "success" : "error");
+    }
     if (Number.isFinite(race.boot_ms)) {
       once("base", "VM", `${demo ? "Simulated boot" : "Base ready"} · ${formatMs(race.boot_ms)}`);
     }
@@ -2171,6 +2189,16 @@ async function loadRaceById(raceId, options = {}) {
     renderRace(data.race);
     if (isRaceActive(data.race)) {
       attachRaceStream(data.race.id);
+    } else if (shouldScroll) {
+      const race = data.race;
+      const start = Date.parse(race.created_at);
+      const recordedMs = Date.parse(race.finished_at) - start;
+      const run = window.B3Activity?.start({
+        title: "Replay · " + race.title,
+        mode: simulated(race) ? "demo" : "live",
+        recordedMs: Number.isFinite(recordedMs) ? recordedMs : 0,
+      });
+      observeRace(race.id, run, start).record(race);
     }
     if (shouldScroll) {
       els.raceSummary.scrollIntoView({ block: "start" });
