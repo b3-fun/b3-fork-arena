@@ -300,7 +300,7 @@ function createMockB3IQServer() {
             `event: exec.stderr\ndata: ${JSON.stringify({ type: "exec.stderr", data: "AssertionError: expected 20 got 24\n" })}\n\n`,
           );
           res.write(
-            `event: exec.exit\ndata: ${JSON.stringify({ type: "exec.exit", exit_code: 1, signal: null, timed_out: false, duration_ms: 18.4 })}\n\n`,
+            `event: exec.exit\ndata: ${JSON.stringify({ type: "exec.exit", exit_code: 1, signal: null, timed_out: policy.failure === "test-timeout", duration_ms: 18.4 })}\n\n`,
           );
         } else {
           res.write(
@@ -1148,6 +1148,30 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   const managed = (extra:Record<string,unknown> = {}) => app.request("/api/races", {
     method:"POST", headers:{"content-type":"application/json"},
     body: JSON.stringify({solver:"harness", preset_id:"token-bucket-race", fork_count:2, ...extra}),
+  });
+
+  it("ends a timed-out managed test once even when its partial output includes an assertion", async () => {
+    mock.reset();
+    mock.policy.failure = "test-timeout";
+    try {
+      const run = await managed();
+      assert.equal(run.status,201);
+      const { race } = await run.json() as { race: RaceRecord };
+      const done = await engine.waitForRace(race.id);
+      assert.ok(done);
+      const lane = done.lanes[1];
+      assert.equal(mock.turns.length,2);
+      assert.equal(mock.state.execCalls.length,2);
+      assert.equal(lane.status,"failed");
+      assert.equal(lane.attempt,1);
+      assert.equal(lane.first_attempt,null);
+      assert.match(lane.error_message!,/Test execution timed out/);
+      assert.equal(lane.logs.filter(e => e.stream === "verdict").length,1);
+      assert.equal(lane.logs.some(e => e.stream === "retry"),false);
+      assert.equal(done.winner_strategy,"OpenCode");
+      assert.equal(done.sandboxes_total,3);
+      assert.equal(done.sandboxes_cleaned,3);
+    } finally { mock.reset(); }
   });
 
   it("races distinct managed agents on the same task, streams milestones and chooses only verified passes", async () => {

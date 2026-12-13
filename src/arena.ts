@@ -1120,6 +1120,9 @@ export class ForkArenaEngine {
           appendLog("verdict", `FAILED on attempt ${attempt} (${failSummary})`);
           updateStatus("failed");
           this.#emit(race.id, "lane.completed", { lane });
+          // A timeout, non-test error or exhausted budget can be final on the
+          // first iteration. Never dispatch another turn after a verdict.
+          return;
         }
       }
     } catch (err) {

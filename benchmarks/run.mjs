@@ -87,6 +87,8 @@ async function race(page, spec, report) {
   const fallback = current.fork_fallback_reason || (["sequential_reuse","parallel_create"].includes(current.fork_mode) ? current.fork_mode : null);
   const submitted = lanes.filter(l => l.exit_code != null && l.diff_additions + l.diff_deletions > 0);
   const competed = lanes.length === 2 && submitted.length === lanes.length && lanes.every(l =>
+    l.logs.filter(entry => entry.stream === "verdict").length === 1 &&
+    l.logs.filter(entry => entry.stream === "retry").length === l.attempt - 1 &&
     receipt(l).covered && (l.exit_code === 0 && passed.includes(l) ||
       l.exit_code === 1 && l.status === "failed" && receipt(l).failedCount > 0 && /^Tests exited with code 1$/.test(l.error_message)));
   const cleanupComplete = current.sandboxes_total > 0 && current.sandboxes_total === current.sandboxes_cleaned;
