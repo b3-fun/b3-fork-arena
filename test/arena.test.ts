@@ -71,7 +71,7 @@ function createMockB3IQServer() {
   };
 
   const agents = new Map<string, Record<string, unknown>>();
-  const turns: {name:string;task:string;conversation:string;key:unknown}[] = [];
+  const turns: {name:string;task:string;conversation:string;instance:string;key:unknown}[] = [];
   const policy = { failure: "" };
   const reset = () => {
     agents.clear();
@@ -132,7 +132,7 @@ function createMockB3IQServer() {
       if (pathname.endsWith("/cancel")) { res.writeHead(200).end("{}"); return; }
       if (pathname.endsWith("/messages")) {
         const body = JSON.parse(await readBody(req));
-        turns.push({name,task:body.text,conversation:body.conversation,key:req.headers["idempotency-key"]});
+        turns.push({name,instance:pathname.split('/').at(-2)!,task:body.text,conversation:body.conversation,key:req.headers["idempotency-key"]});
         if (name.includes("claude-code") && body.conversation.endsWith("_1") && policy.failure !== "missing") {
           res.writeHead(202,{"content-type":"application/json"}).end(JSON.stringify({status:"queued",id:"ses_claude"}));return;
         }
@@ -459,6 +459,15 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.equal(task.split("Failed checks from the suite: ")[1].split("\n")[0], JSON.stringify([suite[index].trim()]));
     assert.doesNotMatch(task, /test_unknown/);
     assert.ok(task.includes(preset.test_code.trim()));
+    assert.doesNotMatch(task,/Skipping Monday/);
+    const retry = (name:string) => buildRetryMessages({
+      initialMessages:[{role:"system",content:"No tools"}], previousCode:"def _schedule(): pass",
+      language:"python",sourceFilename:preset.source_filename,exitCode:1,stdout:"",
+      stderr:"FAIL: "+name+" (TestCronNextRun)",
+      managed:{title:preset.title,contract:"Keep the API",testFilename:preset.test_filename,testCode:preset.test_code},
+    }).at(-1)!.content;
+    assert.match(retry("test_strictly_after_exact_match"),/Skipping Monday/);
+    assert.doesNotMatch(retry("test_unknown"),/Skipping Monday|both Sunday spellings/);
   });
 
   it("retains actionable diagnostics even when verbose runner output buries them", () => {
@@ -1226,6 +1235,10 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       assert.deepEqual(turns.map(t=>t.conversation), [race.id+"_1",race.id+"_2"]);
       assert.notEqual(turns[0].key,turns[1].key);
       assert.equal(turns[0].task,turns[1].task);
+      assert.equal(turns[0].instance, failure === "exit-once" ? "puzzles" : "puzzles-recovery");
+      assert.equal(turns[1].instance, "puzzles-recovery");
+      assert.ok(mock.turns.filter(t => t.name.includes("opencode")).every(t => t.instance === "puzzles"));
+      assert.ok(lane.logs.some(e => e.text === "Using the recovery instance"));
       assert.equal(lane.status, failure === "exit-once" ? "passed" : "failed");
       assert.equal(lane.attempt,1);
       assert.equal(lane.first_attempt,null);

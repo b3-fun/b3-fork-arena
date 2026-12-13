@@ -236,7 +236,10 @@ export function buildRetryMessages(params: {
       }
       if (assertions.size) clues.push("Failed checks from the suite: " + JSON.stringify([...assertions]));
       if (names.has("test_sunday_zero_and_seven_aliases")) {
-        clues.push("After expanding weekday values, both Sunday spellings must produce the same set. Compare the date against that set once. Avoid a second check against the raw values. Preserve other field ranges.");
+        clues.push("Check the weekday parser bounds before converting. Cron accepts both Sunday spellings, 0 and 7. Rejecting 7 during parsing breaks this case even if conversion handles it.");
+      }
+      if (names.has("test_strictly_after_exact_match")) {
+        clues.push("This daily schedule starts on Sunday. Returning Sunday means the lower bound was inclusive. Skipping Monday means the wildcard weekday set lost Monday. Verify that every weekday shifts from cron numbering to Python numbering, including Monday through Saturday. The wildcard must cover all seven distinct weekdays.");
       }
     }
     if (params.language === "javascript") {

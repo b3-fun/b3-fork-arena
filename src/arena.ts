@@ -91,6 +91,9 @@ class AsyncSemaphore {
 }
 
 export class ForkArenaEngine {
+  // Don't send later turns back to a process host that just failed. This
+  // preference lasts for this service process. Both keys are fixed and reused.
+  #claudeRecovery = false;
   readonly #config: AppConfig;
   readonly #db: ArenaDB;
   readonly #b3iq: B3IQClient;
@@ -964,8 +967,13 @@ export class ForkArenaEngine {
       messages.map(m => m.content).join("\n\n"), note => {
         appendLog("harness", note);
         this.#db.updateLane(lane.id, {logs:lane.logs});
-      }, signal,
-    );
+      }, signal, this.#claudeRecovery,
+    ).catch(error => {
+      if (error instanceof HarnessExitedError && !signal.aborted && strategy.id === "harness:claude-code") {
+        this.#claudeRecovery = true;
+      }
+      throw error;
+    });
     let totalInferMs = 0;
     let promptTokens = 0;
     let completionTokens = 0;

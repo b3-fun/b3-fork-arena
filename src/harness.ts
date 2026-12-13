@@ -196,10 +196,10 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
   }
 }
 
-// Fixed, per-template agents and one reusable instance each. Per-race
+// Fixed agents with a bounded set of reusable instances. Per-race
 // conversations stay separate. Never update or delete a pre-existing agent.
 export async function runHarness(
-  config: AppConfig, lane: number, race: string, task: string, log: Log, parent: AbortSignal,
+  config: AppConfig, lane: number, race: string, task: string, log: Log, parent: AbortSignal, recovery = false,
 ): Promise<ChatCompletionResult> {
   const {kind} = RACERS[lane];
   const start = performance.now();
@@ -270,7 +270,9 @@ export async function runHarness(
   // Plan-mode CLIs otherwise try to open the fixture in their empty workspace.
   // Both lanes get the same text. Only the test VM receives files to execute.
   const inlineTask = task + "\n\nThis is a text-only answer for a separate grader. The workspace is empty by design. There is nothing to inspect, edit, execute or plan here. Stay in read-only mode. Reply directly in chat, starting with the fenced code block.";
-  let res = (await request("Turn", path+"/instances/puzzles/messages", { text:inlineTask, conversation:race }))!;
+  const key = recovery && kind === "claude-code" ? "puzzles-recovery" : "puzzles";
+  if (key === "puzzles-recovery") log("Using the recovery instance");
+  let res = (await request("Turn", path+"/instances/"+key+"/messages", { text:inlineTask, conversation:race }))!;
   let session = "";
   let content = "";
   if (!res.headers.get("content-type")?.includes("text/event-stream")) {
