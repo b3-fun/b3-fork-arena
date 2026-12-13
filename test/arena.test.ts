@@ -431,6 +431,21 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.ok(task.length < 3200);
   });
 
+  it("identifies buried unittest failures from the current suite only", () => {
+    const preset = PRESET_CHALLENGES.find(p => p.id === "cron-next-tick")!;
+    const noise = "x".repeat(3200);
+    const task = buildRetryMessages({
+      initialMessages:[{role:"system", content:"No tools"}], previousCode:"def next_run(): pass",
+      language:"python", sourceFilename:preset.source_filename, exitCode:1, stdout:"",
+      stderr:noise + "\nERROR: test_sunday_zero_and_seven_aliases (test_solution.TestCronNextRun)\nFAIL: test_unknown\n" + noise,
+      managed:{title:preset.title, contract:"Keep the API", testFilename:preset.test_filename, testCode:preset.test_code},
+    }).at(-1)!.content;
+    assert.match(task, /Failing unittest cases: test_sunday_zero_and_seven_aliases\./);
+    assert.match(task, /both Sunday spellings/);
+    assert.doesNotMatch(task, /test_unknown/);
+    assert.ok(task.includes(preset.test_code.trim()));
+  });
+
   it("retains actionable diagnostics even when verbose runner output buries them", () => {
     const noise = "x".repeat(6000);
     const task = buildRetryMessages({

@@ -920,6 +920,11 @@ export class ForkArenaEngine {
     const originalDefects = managed && findPresetById(race.preset_id)?.bug_summary;
     const contract = managed ? [
       !suffix && originalDefects && "Defects in the original snippet: " + originalDefects,
+      race.preset_id === "cron-next-tick" && [
+        "The weekday field accepts both 0 and 7 for Sunday, 1 for Monday through 6 for Saturday. This differs from datetime.weekday().",
+        "Keep weekday aliases valid through both parsing and date matching. A weekday wildcard covers all seven days.",
+        "The next match may be years away. Skip dates that cannot match before considering times within a date.",
+      ].join(" "),
       suffix && [
         "Keep executeQuery, priority and evaluate. The grader supplies parseWhere(input, priority). Do not redefine it.",
         "Keep the same node fields. Higher priority binds tighter. AND binds before OR.",

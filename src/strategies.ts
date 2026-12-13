@@ -213,8 +213,21 @@ export function buildRetryMessages(params: {
     const { title, contract, testCode, testFilename } = params.managed;
     // Give short, fixed diagnostics even when a long traceback was truncated.
     const clues: string[] = [];
+    const output = params.stdout + "\n" + params.stderr;
+    if (params.language === "python") {
+      // unittest names each failure again before its traceback, even when
+      // verbose results were split across stdout and stderr.
+      const names = new Set();
+      for (const match of output.matchAll(/^(?:FAIL|ERROR): (test_\w{1,100})\b/gm)) {
+        if (testCode.includes("def " + match[1] + "(")) names.add(match[1]);
+        if (names.size >= 6) break;
+      }
+      if (names.size) clues.push("Failing unittest cases: " + [...names].join(", ") + ".");
+      if (names.has("test_sunday_zero_and_seven_aliases")) {
+        clues.push("Trace both Sunday spellings through field validation and weekday matching. Neither should be rejected or select a different day. Keep the other fields' ranges intact.");
+      }
+    }
     if (params.language === "javascript") {
-      const output = params.stdout + "\n" + params.stderr;
       const notes = assertionNotes(output, testFilename, testCode);
       if (notes.length) clues.push("Failed assertions (runner data): " + JSON.stringify(notes));
       if (/Assignment to constant variable/i.test(output)) {
