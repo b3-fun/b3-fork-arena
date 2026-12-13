@@ -414,6 +414,8 @@ async function fetchHealth() {
 }
 
 async function loadInitialData() {
+  // Fetch history without delaying the editor or enabling replay before presets exist.
+  const history = fetch("./api/races?limit=30", { cache: "no-store" }).catch(() => null);
   try {
     const [presetsRes, strategiesRes] = await Promise.all([
       fetch("./api/presets", { cache: "no-store" }),
@@ -441,7 +443,7 @@ async function loadInitialData() {
     setEditorsCollapsed(true);
     renderIdleLanes();
     syncLaunchControls();
-    const races = await loadHistory();
+    const races = await loadHistory(history);
     const activeRemote = races.find((r) => isRaceActive(r));
     if (activeRemote && !state.currentRace) {
       await loadRaceById(activeRemote.id, { scroll: false });
@@ -2127,11 +2129,15 @@ function attachRaceStream(raceId, run) {
 }
 
 // ---------------- History & Strategy Leaderboard ----------------
-async function loadHistory() {
+let historyVersion = 0;
+async function loadHistory(initial) {
+  if (initial && historyVersion) return [];
+  const version = ++historyVersion;
   try {
-    const res = await fetch("./api/races?limit=30", { cache: "no-store" });
-    if (!res.ok) return [];
+    const res = await (initial ?? fetch("./api/races?limit=30", { cache: "no-store" }));
+    if (!res?.ok) return [];
     const data = await res.json();
+    if (version !== historyVersion) return [];
     const races = data.races || [];
     const stats = data.stats || {};
 

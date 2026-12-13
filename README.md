@@ -1,6 +1,6 @@
 # Fork Arena
 
-**Which fix passes first?** Race OpenCode and Claude Code on one bug. Follow their turns, compare patches and check the winning solution against the same tests.
+Race OpenCode and Claude Code on the same bug. Follow their turns, inspect both patches and see which fix passes the tests first.
 
 <p align="center">
   <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-fork-arena">
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/preview.png" alt="Fork Arena's simulated five-lane example showing a winner, a retry and a failed fix" width="1040" />
+  <a href="https://fork-arena.b3iq.app"><img src="./assets/preview.png" alt="A live SQL repair race with both agents passing and the winning patch open for inspection" width="1040" /></a>
 </p>
 
 ## Compare fixes
