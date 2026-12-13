@@ -1409,12 +1409,9 @@ describe("Mini SQL repair fixture", () => {
     assert.equal(repairRegion(null, preset.source_code).snippet, preset.source_code);
   });
 
-  it("locates descending null placement before pagination even when both ends of a runner log are noisy", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-desc-"));
+  function sqlRetry(broken:string, passed:number) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-retry-"));
     try {
-      const broken = DEMO_REFERENCE_SOLUTIONS[preset.id]
-        .replace("if (aNull) return 1;", "if (aNull) return dir;")
-        .replace("if (bNull) return -1;", "if (bNull) return -dir;");
       fs.writeFileSync(path.join(dir, preset.source_filename), broken);
       fs.writeFileSync(path.join(dir, preset.test_filename), preset.test_code);
       const env = { ...process.env };
@@ -1424,7 +1421,7 @@ describe("Mini SQL repair fixture", () => {
       });
       assert.equal(child.status, 1, child.stderr);
       const trace = child.stdout + "\n" + child.stderr;
-      assert.equal(readSuiteResult("javascript", 3, trace).passedCount, 2);
+      assert.equal(readSuiteResult("javascript", 3, trace).passedCount, passed);
       const noise = "x".repeat(5000);
       const task = (testFilename: string) => buildRetryMessages({
         initialMessages:[{role:"system", content:"No tools"}], previousCode:broken,
@@ -1432,15 +1429,35 @@ describe("Mini SQL repair fixture", () => {
         stdout:noise + "\n" + trace + "\n" + noise, stderr:"",
         managed:{title:preset.title, contract:"Keep the API", testFilename, testCode:preset.test_code},
       }).at(-1)!.content;
-      const prompt = task(preset.test_filename);
-      assert.match(prompt, /test_solution\.mjs line \d+: ASC, secondary keys and non-mutation passed/);
-      assert.match(prompt, /Got \[ null, 100, 50, 20, 20, 9 \], expected \[ 100, 50, 20, 20, 9, null \]/);
-      assert.match(prompt, /Ascending order already works/);
-      assert.doesNotMatch(prompt, /comparator sign/);
       assert.doesNotMatch(task("other.mjs"), /Failed assertions \(runner data\)/);
+      return task(preset.test_filename);
     } finally {
       fs.rmSync(dir, {recursive:true, force:true});
     }
+  }
+
+  it("locates descending null placement before pagination even when both ends of a runner log are noisy", () => {
+    const broken = DEMO_REFERENCE_SOLUTIONS[preset.id]
+      .replace("if (aNull) return 1;", "if (aNull) return dir;")
+      .replace("if (bNull) return -1;", "if (bNull) return -dir;");
+    const prompt = sqlRetry(broken, 2);
+    assert.match(prompt, /test_solution\.mjs line \d+: ASC, secondary keys and non-mutation passed/);
+    assert.match(prompt, /Got \[ null, 100, 50, 20, 20, 9 \], expected \[ 100, 50, 20, 20, 9, null \]/);
+    assert.match(prompt, /Ascending order already works/);
+    assert.doesNotMatch(prompt, /comparator sign|Trace the operand|Check OR with/);
+  });
+
+  it("distinguishes equality losing UNKNOWN below NOT from OR ignoring its right operand", () => {
+    const reference = DEMO_REFERENCE_SOLUTIONS[preset.id];
+    const equality = reference.replace("const rhs = node.value;",
+      'const rhs = node.value; if (node.op === "=") return lhs === rhs;');
+    const eqPrompt = sqlRetry(equality, 2);
+    assert.match(eqPrompt, /Trace the operand of NOT, starting at the equality branch/);
+    assert.doesNotMatch(eqPrompt, /Check OR with/);
+    const leftOnly = reference.replace('case "OR": {', 'case "OR": { return evalAst(node.left, row);');
+    const orPrompt = sqlRetry(leftOnly, 1);
+    assert.match(orPrompt, /Check OR with FALSE on the left and TRUE on the right/);
+    assert.doesNotMatch(orPrompt, /Trace the operand/);
   });
 
   it("starts with three genuine assertion failures in the shared suite", () => {

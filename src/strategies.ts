@@ -247,8 +247,13 @@ export function buildRetryMessages(params: {
       if (/has already been declared/i.test(output)) {
         clues.push("Remove duplicate declarations, including any helpers supplied by the grader.");
       }
-      if (/(?:✖|not ok)[^\n]*SQL three-valued/i.test(output)) {
+      if (notes.some(note => note.includes("NOT preserves UNKNOWN."))) {
+        clues.push("Trace the operand of NOT, starting at the equality branch. A missing value compared with a number produces null in SQL. Check all comparison operators for the same rule, even if != already works. Only TRUE selects a row.");
+      } else if (/(?:✖|not ok)[^\n]*SQL three-valued/i.test(output)) {
         clues.push("Review NULL comparisons and NOT. Negating UNKNOWN must still produce UNKNOWN. Check IS NULL separately.");
+      }
+      if (notes.some(note => note.includes("side of OR"))) {
+        clues.push("Check OR with FALSE on the left and TRUE on the right. Either TRUE determines OR. Either FALSE determines AND. Otherwise an UNKNOWN operand propagates.");
       }
       if (notes.some(note => note.includes("Check DESC with nulls last before pagination."))) {
         clues.push("Ascending order already works. Inspect the missing-value branches of Array.sort. Negative places the left row before the right row. Positive places it after. The missing row must come last in both calls. Preserve numeric comparison and pagination.");

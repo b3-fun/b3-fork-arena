@@ -539,6 +539,7 @@ test("AND binds tighter than OR, parentheses and NOT work", () => {
   assert.deepEqual(
     res.map((r) => r.id),
     [1, 2, 3],
+    "The right side of OR can still match when the left side is false. Check both predicates.",
   );
 
   // A left-to-right evaluator would discard the second core row here.
@@ -579,7 +580,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
   assert.deepEqual(
     notEq.map((r) => r.id),
     [1, 3, 5],
-    "NOT preserves UNKNOWN. A missing score must stay excluded.",
+    "NOT preserves UNKNOWN. Check equality first. NULL = a value must be UNKNOWN, never false.",
   );
 
   const nulls = executeQuery(ROWS, {
@@ -589,6 +590,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
   assert.deepEqual(
     nulls.map((r) => r.id),
     [4, 5],
+    "Each IS NULL test returns a boolean. Either side of OR can match independently.",
   );
 
   const inList = executeQuery(ROWS, {
