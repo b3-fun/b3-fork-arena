@@ -942,6 +942,25 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(engine.activeSandboxCount, 0);
   });
 
+  it("refuses a strategy winner when a successful report omits a declared test", async () => {
+    mock.reset();
+    // The fixture runner prints a successful four-test report.
+    const response = await app.request("/api/races", {
+      method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify({
+        title:"Five required checks", language:"python", source_code:"def buggy(): return 0\n",
+        test_code:Array.from({length:5}, (_,i) => `def test_case_${i}(): pass\n`).join(""),
+        fork_count:2,
+      }),
+    });
+    assert.equal(response.status,201);
+    const {race} = await response.json() as {race: RaceRecord};
+    const result = await engine.waitForRace(race.id);
+    assert.equal(result?.winner_lane_id,null);
+    assert.ok(result?.lanes.every(lane => lane.status === "failed" && lane.error_message?.includes("complete passing test report")));
+    assert.equal(result?.sandboxes_cleaned, result?.sandboxes_total);
+  });
+
   it("reports honest failure and guarantees sandbox teardown when upstream inference fails", async () => {
     mock.reset();
     mock.state.inferFailAll = true;
@@ -1703,6 +1722,7 @@ it("persists first attempts while grading only the latest patch, including an in
       const first = saved.lanes[pending.lane_index].first_attempt!;
       assert.deepEqual(pending.first_attempt,event);
       assert.deepEqual(first,event);
+      assert.ok(first.elapsed_ms! > 0 && first.elapsed_ms! <= saved.lanes[pending.lane_index].total_ms!);
       assert.equal(files.get(first.sandbox_id!), first.candidate_code);
       assert.match(first.diff_text,/\+export const answer = 1;/);
       assert.deepEqual([first.exec_ms, first.infer_ms, first.exit_code], [12,3,1]);

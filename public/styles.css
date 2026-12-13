@@ -1440,3 +1440,55 @@ dialog.arena-dialog::backdrop {
   .start-grid .lane-num { display:none; }
 }
 @media(max-width:360px) { .start-grid { grid-template-columns:70px 1fr 84px 1fr 56px; } }
+
+/* Each segment is an actual attempt receipt on the same race clock. */
+.timeline-row { cursor:default; min-height:68px }
+.timeline-row .lane-label, .timeline-row .attempts button {
+  background:none; border:0; color:inherit; font:inherit; padding:0; text-align:left;
+}
+.timeline-row .attempts button { display:grid; place-items:center; min-height:32px }
+.timeline-row .attempts button[aria-pressed=true] .attempt { box-shadow:0 0 0 1px currentColor }
+.timeline-row button:enabled { cursor:pointer }
+.timeline-row button:enabled:hover { color:var(--hp4-accent); filter:brightness(.93) }
+.timeline-row button:active { transform:scale(.98) }
+.timeline-row .track { height:46px }
+.timeline-row .track .elapsed { height:32px; background:none; display:flex; gap:0 }
+.timeline-row .race-segment {
+  font:600 12px var(--b3-font-sans); white-space:nowrap; text-overflow:ellipsis; overflow:hidden;
+  border:none; border-radius:5px; padding:0; background:var(--app-ptext); color:var(--ov-card);
+}
+.timeline-row .race-segment + button { background-image:repeating-linear-gradient(128deg,transparent 0 6px,#8883 7px 9px); border-left:2px solid var(--ov-card) }
+.timeline-row .race-segment.pending { background-color:var(--app-stext) }
+.is-winner .race-segment { color:white; background-color:var(--hp4-accent) }
+.timeline-row .race-segment.failed { color:var(--hp4-danger); background-color:var(--diff-del-bg) }
+.timeline-row .race-segment[aria-pressed=true],.timeline-row .race-segment:enabled:hover {
+  outline:2px solid var(--hp4-accent); outline-offset:2px;
+}
+.timeline-row .race-segment:enabled:hover { color:var(--ov-card) }
+#compare-first[hidden]{display:none}
+#pit-wall {scroll-margin-top:66px}
+#attempt-results code {font-size:12px}
+.timeline-row .race-segment.failed:enabled:hover { color:var(--hp4-danger) }
+.timeline-row .race-segment[aria-pressed=true] { color:var(--ov-card) }
+.timeline-row .race-segment.failed[aria-pressed=true] { color:var(--hp4-danger) }
+.is-winner .race-segment.passed[aria-pressed=true] { color:white }
+.review-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(245px,28%); gap:20px }
+#attempt-results { font-size:13px; overflow-wrap:anywhere; max-height:400px; overflow:auto }
+#attempt-results > div, #attempt-results p { display:flex; gap:10px; align-items:center }
+#attempt-results > div { justify-content:space-between }
+#attempt-results p { margin:10px 0 }
+#attempt-results .pass b { color:var(--hp4-live-text) }
+#attempt-results code,#attempt-results .fail b { color:var(--hp4-danger) }
+#attempt-results code { display:block; margin:6px 0; padding:8px; background:var(--diff-del-bg); border-radius:5px }
+#pit-heading { font-size:19px; letter-spacing:-.035em }
+@media(max-width:880px) {
+ .review-grid { grid-template-columns:minmax(0,1fr); gap:10px }
+ #attempt-results { grid-row:1 }
+ .timeline-row .lane-label { grid-area:name }
+ .timeline-row .attempts button:first-child { margin-right:36px }
+ .timeline-row .attempts button .attempt:first-child { margin-right:0 }
+ .timeline-row .attempts button:first-child .attempt::before { display:none }
+ .timeline-row .attempts button:last-child { position:relative }
+ .lane-col:has(.timeline-row) .trace-link,.lane-col:has(.timeline-row) .checks summary { top:auto; bottom:4px; margin-top:0 }
+ .timeline-row .attempts { min-height:36px }
+}

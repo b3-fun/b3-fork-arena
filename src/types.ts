@@ -59,6 +59,8 @@ export interface DiffStats {
 // Immutable evidence from the first execution, present only when a repair
 // was attempted. Both attempts share the chronological log on the lane.
 export interface FirstAttempt {
+  // Elapsed from the shared race origin. Absent in historical receipts.
+  elapsed_ms?: number;
   sandbox_id: string | null;
   candidate_code: string;
   diff_text: string;

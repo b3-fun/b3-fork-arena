@@ -325,8 +325,9 @@
           </div>
           <div class="diff-controls">
             <div class="b3-seg" role="group" aria-label="Diff view mode">
-              <button type="button" class="active" data-diff-mode="split" aria-pressed="true">Side-by-side</button>
-              <button type="button" data-diff-mode="unified" aria-pressed="false">Unified</button>
+              <button type="button" id="compare-first" aria-pressed="false" hidden>Since first</button>
+              <button type="button" data-diff-mode="split" aria-pressed="false">Side-by-side</button>
+              <button type="button" class="active" data-diff-mode="unified" aria-pressed="true">Unified</button>
             </div>
             <button type="button" id="btn-copy-patch" class="b3-btn b3-btn-raised" data-size="sm">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -346,7 +347,10 @@
 
         <div class="b3-card-body diff-body">
           <div id="diff-meta-strip" class="diff-meta-strip tabular-nums"></div>
-          <div id="diff-viewport" class="diff-viewport"></div>
+          <div class="review-grid">
+            <div id="diff-viewport" class="diff-viewport"></div>
+            <div id="attempt-results" aria-live="polite"></div>
+          </div>
         </div>
       </section>
 

@@ -1073,8 +1073,10 @@ export class ForkArenaEngine {
               /^(?:Ran 0 tests|[#ℹ]\s+(?:pass|tests)\s+0)\b/m.test(output))) {
             throw new Error("No verified fix. Expected a changed file and passing checks.");
           }
-          if (managed) {
-            const expected = suiteSize(race.language, race.test_code);
+          const expected = suiteSize(race.language, race.test_code);
+          // Standalone custom scripts can lack a test reporter. For declared
+          // suites an exit code alone cannot distinguish partial or skipped runs.
+          if (managed || (!race.demo_mode && expected > 0)) {
             if (!readSuiteResult(race.language, expected, output).complete) {
               throw new Error("No verified fix. Expected a changed file and a complete passing test report.");
             }
@@ -1110,6 +1112,7 @@ export class ForkArenaEngine {
           const counts = readSuiteResult(race.language, suiteSize(race.language, race.test_code),
             execRes.stdout + "\n" + execRes.stderr);
           lane.first_attempt = {
+            elapsed_ms: roundMs(performance.now() - raceForkEnd),
             sandbox_id: lane.sandbox_id,
             candidate_code: candidateCode,
             diff_text: diffRes.diff,

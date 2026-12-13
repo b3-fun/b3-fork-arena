@@ -118,9 +118,14 @@ export class DemoB3IQClient implements B3IQClient {
       (matchedPreset ? DEMO_REFERENCE_SOLUTIONS[matchedPreset.id] : null) ??
       extractOriginalCode(userPrompt);
 
-    // Simulate Strategy 3 needing a realistic Attempt 2 retry on first try.
-    if (sys.includes("Strategy 3") && !isRetry) {
-      code = `# DEMO_FAIL_ONCE\n${code}`;
+    // The sample token bucket deliberately misses one guard on its first
+    // attempt. Its two receipts show the exact line that changes on repair.
+    if (matchedPreset?.id === "token-bucket-race") {
+      if (!isRetry && sys.includes("Strategy 2")) {
+        code = code.replace("min(self.capacity, self.tokens + elapsed * self.refill_rate)", "self.tokens + elapsed * self.refill_rate");
+      }
+    } else if (sys.includes("Strategy 3") && !isRetry) {
+      code = `${fence === "python" ? "#" : "//"} DEMO_FAIL_ONCE\n${code}`;
     } else {
       const strategyBanner =
         fence === "python"
@@ -146,9 +151,17 @@ export class DemoB3IQClient implements B3IQClient {
 
     const solutionEntry = [...sbx.files.entries()].find(([p]) => p.includes("solution."));
     const code = solutionEntry?.[1] ?? "";
-    const shouldFail = code.includes("DEMO_FAIL_ONCE");
-
-    const lines = shouldFail
+    const tokenSuite = PRESET_CHALLENGES.find(p => p.id === "token-bucket-race")!;
+    const token = [...sbx.files.values()].includes(tokenSuite.test_code) && code.includes("def _refill_locked");
+    const shouldFail = token ? !code.includes("min(self.capacity, self.tokens + elapsed * self.refill_rate)") : code.includes("DEMO_FAIL_ONCE");
+    const names = [...tokenSuite.test_code.matchAll(/def (test_\w+)\(/g)].map(m => m[1]);
+    const lines = token ? [
+      `$ ${cmd.join(" ")}\n`,
+      ...names.map(name => `${name} ... ${shouldFail && name === "test_refill_is_clamped_to_capacity" ? "FAIL" : "ok"}\n`),
+      ...(shouldFail ? ["AssertionError: 504.0 != 10.0 within 6 places\n"] : []),
+      `Ran ${names.length} tests in 0.012s\n`,
+      shouldFail ? "FAILED (failures=1)\n" : "OK\n",
+    ] : shouldFail
       ? [
           `$ ${cmd.join(" ")}\n`,
           "Running test suite inside isolated Firecracker microVM...\n",
@@ -160,7 +173,7 @@ export class DemoB3IQClient implements B3IQClient {
           "test_core_invariants ... ok\n",
           "test_edge_cases ... ok\n",
           "test_performance_budget ... ok\n",
-          `Ran 4 tests in ${(0.012 + laneIdx * 0.004).toFixed(3)}s\n`,
+          `Ran 3 tests in ${(0.012 + laneIdx * 0.004).toFixed(3)}s\n`,
           "OK\n",
         ];
 

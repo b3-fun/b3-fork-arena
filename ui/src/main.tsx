@@ -1,3 +1,4 @@
+import { createUnifiedDiff } from "../../src/diff"
 import { attachMap } from "./run-map"
 // Mount the same shadcn controls in static and server-rendered templates.
 // The public API uses DOM values so forms, keyboard shortcuts and labels still work.
@@ -148,4 +149,4 @@ function setOptions(trigger: Element, options: Choice[], selected?: string) {
   if (!update) throw new TypeError("Mount the select before updating its options")
   update(options.map(item => ({...item, value: String(item.value)})), selected)
 }
-Object.assign(window, { B3UI: { cn, attachMap, mount, unmount, setOptions, confirm, alert } })
+Object.assign(window, { B3UI: { cn, createUnifiedDiff, attachMap, mount, unmount, setOptions, confirm, alert } })

@@ -48,7 +48,9 @@ const state = {
   activePresetId: null,
   currentRace: null,
   activeDiffLaneId: null,
-  diffMode: "split",
+  diffMode: "unified",
+  selectedAttempt: "latest",
+  compareFirst: true,
   modalDiffMode: "split",
   modalLaneId: null,
   modalAttempt: "latest",
@@ -1098,6 +1100,7 @@ function renderRace(race) {
   document.querySelector(".pit-toolbar").hidden = false;
   document.getElementById("race-preview").hidden = true;
   const savedScrolls = captureTerminalScrollPositions();
+  if (state.currentRace?.id !== race.id) state.selectedAttempt = "latest";
   state.currentRace = race;
   if (raceObserver?.id === race.id) raceObserver.record(race);
   els.raceSummary.hidden = false;
@@ -1106,6 +1109,9 @@ function renderRace(race) {
   els.laneGrid.classList.toggle("managed", managed);
   els.pitRaceTitle.textContent = race.title || "";
   renderSuite(race);
+  if (race.winner_strategy) {
+    document.getElementById("pit-heading").textContent = race.winner_strategy + " passed first";
+  }
 
   const isRunning = isRaceActive(race);
   const passedCount = race.lanes.filter((l) => l.status === "passed").length;
@@ -1231,10 +1237,11 @@ function renderRace(race) {
   if (els.diffDialog.open && race.lanes.some(l => l.id === state.modalLaneId)) openDiffDialog(state.modalLaneId);
 
   // Show diff workbench if any lane has candidate code
-  const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
+  const lanesWithCode = race.lanes.filter((l) => l.candidate_code || l.first_attempt);
   if (lanesWithCode.length > 0) {
     if (!state.activeDiffLaneId || !lanesWithCode.some((l) => l.id === state.activeDiffLaneId)) {
       state.activeDiffLaneId = race.winner_lane_id || lanesWithCode[0].id;
+      state.selectedAttempt = "latest";
     }
     renderDiffSection(race);
   } else {
@@ -1249,6 +1256,26 @@ function renderRace(race) {
   } else {
     stopElapsedLoop();
   }
+}
+
+// Never estimate a missing historical boundary from model or execution times.
+function renderSegments(lane, now) {
+  const end = laneMillis(lane, now);
+  const cut = lane.first_attempt?.elapsed_ms;
+  const [first, retry] = testAttempts(lane);
+  const segment = (which, label, result, time, width) => {
+    const title = `${lane.strategy_label} · ${label} · ${result} · ${formatMs(time)}`;
+    const tone = result === "Pass" ? "passed" : result === "Pending" ? "pending" : "failed";
+    return `<button class="${B3UI.cn("race-segment",tone)}" data-view="${which}" data-action="receipt"
+      type="button" data-lane-id="${escapeHtml(lane.id)}" aria-label="${escapeHtml(title)}" title="${escapeHtml(title)}"
+      aria-controls="diff-section" style="width:${width}%" ${lane.first_attempt || lane.candidate_code ? "" : "disabled"}>
+      ${label} · ${result}</button>`;
+  };
+  if (Number.isFinite(cut) && cut > 0 && end > 0) {
+    const pct = Math.min(100, cut / end * 100);
+    return segment("first","First",first,cut,pct) + segment("latest","Retry",retry,end,100-pct);
+  }
+  return segment("latest",retry ? "Total" : "First",retry || first,end,100);
 }
 
 function renderLaneCardHtml(lane, race, scale, expanded) {
@@ -1273,16 +1300,22 @@ function renderLaneCardHtml(lane, race, scale, expanded) {
   const managed = race.solver === "harness";
   return `
     <article class="${classes}" data-lane-id="${id}">
-      <button class="${B3UI.cn("compare-row", running ? "in-progress" : isFail && "is-failed")}" type="button" data-action="select-patch" data-lane-id="${id}"
-              aria-controls="diff-section" aria-pressed="false" ${hasPatch ? "" : "disabled"}>
-        <span class="lane-label"><span class="lane-num">0${lane.lane_index + 1}</span><span>${escapeHtml(lane.strategy_label)}${managed ? `<small data-progress>${escapeHtml(laneDetail(lane))}</small>` : ""}</span></span>
+      <div class="${B3UI.cn("compare-row", "timeline-row", running ? "in-progress" : isFail && "is-failed")}">
+        <button class="lane-label" type="button" data-action="select-patch" data-lane-id="${id}" ${hasPatch ? "" : "disabled"}>
+          <span class="lane-num">0${lane.lane_index + 1}</span><span>${escapeHtml(lane.strategy_label)}${managed ? `<small data-progress>${escapeHtml(laneDetail(lane))}</small>` : ""}</span>
+        </button>
         <span class="attempts">
-          ${attemptCell(first, "First")}${attemptCell(retry, "Retry")}
+          ${[first,retry].map((result,i) => {
+            const attempt = i ? "latest" : lane.first_attempt ? "first" : "latest";
+            const mark = attemptCell(result, i ? "Retry" : "First");
+            return (!i && (lane.first_attempt || (!retry && hasPatch))) || (i && retry && lane.first_attempt)
+              ? `<button type="button" data-action="receipt" data-lane-id="${id}" data-view="${attempt}" aria-controls="diff-section">${mark}</button>` : mark;
+          }).join("")}
         </span>
-        <span class="track" aria-hidden="true"><span style="width:${width}%"></span></span>
+        <div class="track"><span class="elapsed" style="width:${width}%">${renderSegments(lane, Date.now())}</span></div>
         <span class="time" data-lane-elapsed="${id}">${escapeHtml(elapsedVal)}</span>
         ${renderLanePill(lane)}
-      </button>
+      </div>
       <button type="button" class="trace-link b3-btn b3-btn-quiet" data-size="sm" data-action="inspect-log"
         data-lane-id="${id}" aria-label="Log for ${escapeHtml(lane.strategy_label)}" ${canInspect ? "" : "disabled"}>Log ↗</button>
       <details class="checks" data-checks="${id}" ${expanded ? "open" : ""}>
@@ -1339,7 +1372,13 @@ function startElapsedLoop() {
       race.lanes.forEach((lane, i) => {
         if (!rows[i]) return;
         const elapsed = laneMillis(lane, now);
-        rows[i].querySelector(".track span").style.width = `${100 * elapsed / scale}%`;
+        const bars = rows[i].querySelector(".elapsed");
+        bars.style.width = `${100 * elapsed / scale}%`;
+        if (bars.children.length === 2 && elapsed > 0) {
+          const first = Math.min(100, lane.first_attempt.elapsed_ms / elapsed * 100);
+          bars.children[0].style.width = first + "%";
+          bars.children[1].style.width = (100 - first) + "%";
+        }
         if (lane.total_ms == null && lane.started_at) {
           rows[i].querySelector(".time").textContent = formatMs(elapsed);
         }
@@ -1360,24 +1399,70 @@ function stopElapsedLoop() {
 // ---------------- Diff Rendering ----------------
 function renderDiffSection(race) {
   els.diffSection.hidden = false;
-  const lanesWithCode = race.lanes.filter((l) => Boolean(l.candidate_code));
-  for (const row of els.laneGrid.querySelectorAll(".compare-row")) {
-    row.setAttribute("aria-pressed", String(row.dataset.laneId === state.activeDiffLaneId));
+  const lanesWithCode = race.lanes.filter((l) => l.candidate_code || l.first_attempt);
+  for (const row of els.laneGrid.querySelectorAll("[data-view]")) {
+    row.setAttribute("aria-pressed", String(row.dataset.laneId === state.activeDiffLaneId && row.dataset.view === state.selectedAttempt));
   }
 
-  const activeLane = lanesWithCode.find((l) => l.id === state.activeDiffLaneId) || lanesWithCode[0];
-  if (!activeLane) return;
+  const lane = lanesWithCode.find((l) => l.id === state.activeDiffLaneId) || lanesWithCode[0];
+  if (!lane) return;
+  let activeLane = inspectedAttempt(lane, state.selectedAttempt);
+  const first = lane.first_attempt && state.selectedAttempt === "first";
+  const label = first ? "First attempt" : lane.attempt > 1 ? "Retry" : "First attempt";
+  const elapsed = first ? lane.first_attempt.elapsed_ms : lane.total_ms;
+  const compare = document.getElementById("compare-first");
+  compare.hidden = first || !lane.first_attempt || !lane.candidate_code;
+  const comparing = !compare.hidden && state.compareFirst;
+  compare.classList.toggle("active", comparing);
+  compare.setAttribute("aria-pressed", String(comparing));
+  for (const button of document.querySelectorAll("[data-diff-mode]")) {
+    const pressed = !comparing && button.dataset.diffMode === state.diffMode;
+    button.classList.toggle("active", pressed);
+    button.setAttribute("aria-pressed", String(pressed));
+  }
+  let priorError = "";
+  if (comparing) {
+    const before = inspectedAttempt(lane, "first");
+    priorError = parseLaneTestResults(before, coalesceLaneBlocks(before).activeLines).errorHint;
+    const {diff, stats} = B3UI.createUnifiedDiff(before.candidate_code, lane.candidate_code,
+      race.language === "python" ? "solution.py" : "solution.mjs");
+    activeLane = {...activeLane, diff_text: diff, diff_additions: stats.additions, diff_deletions: stats.deletions};
+  }
+  document.getElementById("diff-heading").textContent = lane.strategy_label + " / " + label;
+  els.btnCopyPatch.disabled = !activeLane.candidate_code;
+  for (const button of document.querySelectorAll("[data-diff-mode]")) button.disabled = !activeLane.candidate_code;
+  const parsed = parseLaneTestResults(activeLane, coalesceLaneBlocks(activeLane).activeLines);
+  const outcome = first ? testAttempts(lane)[0] : testAttempts(lane)[1] || testAttempts(lane)[0];
+  const summary = parsed.checks.length ? `${parsed.passedCount}/${parsed.checks.length} listed checks passed` : "Checks · " + outcome;
+  document.getElementById("attempt-results").innerHTML = `
+    <div><strong>${escapeHtml(summary)}</strong><button type="button" class="b3-btn b3-btn-quiet" data-size="sm" id="receipt-log">View log ↗</button></div>
+    ${!first && lane.error_message && outcome === "No result" ? `<code>${escapeHtml(formatConciseLaneError(lane, race))}</code>` : ""}
+    ${parsed.errorHint ? `<code>${escapeHtml(parsed.errorHint)}</code>` : ""}
+    ${parsed.checks.map(c => `<p class="${c.status}"><b>${c.status === "pass" ? "✓" : c.status === "skip" ? "–" : "×"}</b>${escapeHtml(c.name.replaceAll("_"," "))}</p>`).join("")}
+    ${priorError ? `<code>First attempt · ${escapeHtml(priorError)}</code>` : ""}
+    ${!first && lane.first_attempt ? '<button type="button" class="b3-btn b3-btn-raised" data-size="sm" id="see-first">Inspect first failure</button>' : ""}
+  `;
+  document.getElementById("receipt-log").onclick = () => {
+    state.modalDiffMode = "raw";
+    openDiffDialog(lane.id, state.selectedAttempt);
+  };
+  document.getElementById("see-first")?.addEventListener("click", () => {
+    state.selectedAttempt = "first";
+    renderDiffSection(race);
+  });
 
   els.diffMetaStrip.innerHTML = `
-    <span><strong>${escapeHtml(activeLane.strategy_label)}</strong></span>
+    <span><strong>${escapeHtml(outcome)}</strong></span>
     ${simulated(race) ? "<span>Simulated result</span>" : ""}
     <span>Exit code <strong>${activeLane.exit_code ?? "--"}</strong></span>
-    <span>Total <strong>${formatMs(activeLane.total_ms)}</strong></span>
+    <span>Elapsed <strong>${formatMs(elapsed)}</strong></span>
     <span>Tests <strong>${formatMs(activeLane.exec_ms)}</strong></span>
-    <span>Delta <strong class="stat-add">+${activeLane.diff_additions}</strong> / <strong class="stat-del">-${activeLane.diff_deletions}</strong></span>
+    <span>${comparing ? "Since first attempt" : "From original"} <strong class="stat-add">+${activeLane.diff_additions}</strong> / <strong class="stat-del">-${activeLane.diff_deletions}</strong></span>
   `;
 
-  els.diffViewport.innerHTML = buildDiffMarkup(race.source_code, activeLane, state.diffMode);
+  els.diffViewport.innerHTML = buildDiffMarkup(race.source_code, activeLane, comparing ? "unified" : state.diffMode);
+  const change = els.diffViewport.querySelector(".diff-row-del, .diff-row-add");
+  if (change) els.diffViewport.scrollTop = Math.max(0, change.offsetTop - els.diffViewport.offsetTop - 55);
 }
 
 function buildRawLogsModalMarkup(lane) {
@@ -1488,12 +1573,12 @@ function syncModalDiffButtons(mode) {
 }
 
 // Original runs predate saved attempts. Keep their complete log and latest patch.
-function inspectedAttempt(lane) {
+function inspectedAttempt(lane, which = state.modalAttempt) {
   if (!lane?.first_attempt) return lane;
-  const first = state.modalAttempt === "first";
+  const first = which === "first";
   const boundary = lane.logs.findIndex(entry => entry.stream === "retry");
   const logs = boundary < 0 ? (first ? [] : lane.logs) :
-    first ? lane.logs.slice(0, boundary + 1) : lane.logs.slice(boundary + 1);
+    first ? lane.logs.slice(0, boundary) : lane.logs.slice(boundary + 1);
   if (first) {
     return { ...lane, ...lane.first_attempt, attempt: 1, is_winner: false,
       status: "failed", logs };
@@ -1526,11 +1611,11 @@ function syncAttemptPicker(lane) {
   });
 }
 
-function openDiffDialog(laneId) {
+function openDiffDialog(laneId, which = "latest") {
   const race = state.currentRace;
   const lane = race?.lanes.find(l => l.id === laneId);
   if (!lane) return;
-  if (!els.diffDialog.open || state.modalLaneId !== laneId) state.modalAttempt = "latest";
+  if (!els.diffDialog.open || state.modalLaneId !== laneId) state.modalAttempt = which;
   state.modalLaneId = laneId;
   const view = inspectedAttempt(lane);
   syncAttemptPicker(lane);
@@ -2082,7 +2167,7 @@ function attachRaceStream(raceId, run) {
         state.currentRace.winner_strategy = ev.payload.lane.strategy_label;
         state.currentRace.winner_total_ms = ev.payload.lane.total_ms;
         state.currentRace.winner_exec_ms = ev.payload.lane.exec_ms;
-        state.activeDiffLaneId = ev.payload.lane.id;
+        if (state.selectedAttempt !== "first") state.activeDiffLaneId = ev.payload.lane.id;
       }
       renderRace(state.currentRace);
     }
@@ -2256,6 +2341,7 @@ async function loadRaceById(raceId, options = {}) {
     if (selection !== raceSelection) return;
     closeActiveStream();
     state.activeDiffLaneId = data.race.winner_lane_id || null;
+    state.selectedAttempt = "latest";
     renderRace(data.race);
     if (isRaceActive(data.race)) {
       attachRaceStream(data.race.id);
@@ -2492,7 +2578,9 @@ function bindEvents() {
     const laneId = btn.dataset.laneId;
     const lane = state.currentRace.lanes.find((l) => l.id === laneId);
     if (!lane) return;
-    if (btn.dataset.action === "select-patch" && lane.candidate_code) {
+    if (btn.dataset.action === "receipt" || (btn.dataset.action === "select-patch" && lane.candidate_code)) {
+      state.selectedAttempt = btn.dataset.view || "latest";
+      state.compareFirst = true;
       state.activeDiffLaneId = lane.id;
       renderDiffSection(state.currentRace);
     } else if (btn.dataset.action === "inspect-log") {
@@ -2504,6 +2592,7 @@ function bindEvents() {
       syncModalDiffButtons("split");
       if (lane.candidate_code) {
         state.activeDiffLaneId = lane.id;
+        state.selectedAttempt = "latest";
         renderDiffSection(state.currentRace);
       }
       openDiffDialog(lane.id);
@@ -2514,6 +2603,7 @@ function bindEvents() {
 
   for (const btn of document.querySelectorAll("[data-diff-mode]")) {
     btn.addEventListener("click", () => {
+      state.compareFirst = false;
       state.diffMode = btn.dataset.diffMode;
       for (const b of document.querySelectorAll("[data-diff-mode]")) {
         const active = b === btn;
@@ -2532,15 +2622,20 @@ function bindEvents() {
     });
   }
 
+  document.getElementById("compare-first").addEventListener("click", () => {
+    state.compareFirst = true;
+    renderDiffSection(state.currentRace);
+  });
+
   els.btnCopyPatch.addEventListener("click", () => {
-    const lane = state.currentRace?.lanes.find((l) => l.id === state.activeDiffLaneId);
+    const lane = inspectedAttempt(state.currentRace?.lanes.find((l) => l.id === state.activeDiffLaneId), state.selectedAttempt);
     if (lane?.candidate_code) void copyText(lane.candidate_code, "Patched source copied");
   });
 
   els.btnOpenDiffModal.addEventListener("click", () => {
     state.modalDiffMode = state.diffMode;
     syncModalDiffButtons(state.diffMode);
-    if (state.activeDiffLaneId) openDiffDialog(state.activeDiffLaneId);
+    if (state.activeDiffLaneId) openDiffDialog(state.activeDiffLaneId, state.selectedAttempt);
   });
 
   els.attemptPicker.addEventListener("click", (e) => {
