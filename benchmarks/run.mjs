@@ -1,3 +1,4 @@
+import { checkAttempts } from "./attempts.mjs";
 import { readSuiteResult, suiteSize } from "../src/strategies.ts";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
@@ -119,6 +120,9 @@ async function race(page, spec, report) {
       : !cleanupComplete ? "Unconfirmed VM cleanup" : !verified ? "Missing passing test evidence" : "Browser error or first pass mismatch";
   }
   report.score = demo ? null : Number(report.pass);
+  for (const [i, lane] of lanes.entries()) {
+    if (lane.first_attempt) report.lanes[i].first = await checkAttempts(page, lane);
+  }
   await page.waitForTimeout(250);
   const collapse = page.locator('button[aria-label="Collapse activity"]:visible').first();
   if(await collapse.count()) await collapse.click({timeout:2000}).catch(()=>{});

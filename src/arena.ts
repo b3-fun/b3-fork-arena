@@ -865,11 +865,11 @@ export class ForkArenaEngine {
       });
     };
 
-    const updateStatus = (status: LaneRecord["status"], extra: Partial<LaneRecord> = {}) => {
+    const updateStatus = (status: LaneRecord["status"], retryReason?: string) => {
       lane.status = status;
-      Object.assign(lane, extra);
       this.#db.updateLane(lane.id, {
         status,
+        ...(status === "retrying" ? { first_attempt: lane.first_attempt, sandbox_id: lane.sandbox_id } : {}),
         attempt: lane.attempt,
         infer_ms: lane.infer_ms,
         exec_ms: lane.exec_ms,
@@ -888,6 +888,16 @@ export class ForkArenaEngine {
         is_winner: lane.is_winner,
         finished_at: lane.finished_at,
       });
+      if (status === "retrying") {
+        this.#emit(race.id, "lane.retry", {
+          lane_id: lane.id,
+          lane_index: lane.lane_index,
+          attempt: lane.attempt,
+          reason: retryReason,
+          sandbox_id: lane.sandbox_id,
+          first_attempt: lane.first_attempt,
+        });
+      }
       this.#emit(race.id, "lane.status", {
         lane_id: lane.id,
         lane_index: lane.lane_index,
@@ -900,7 +910,7 @@ export class ForkArenaEngine {
         diff_additions: lane.diff_additions,
         diff_deletions: lane.diff_deletions,
         is_winner: lane.is_winner,
-        ...(status === "testing" ? {candidate_code: lane.candidate_code, diff_text: lane.diff_text} : {}),
+        ...(status === "testing" || status === "retrying" ? {candidate_code: lane.candidate_code, diff_text: lane.diff_text} : {}),
         error_message: lane.error_message,
       });
     };
@@ -910,7 +920,13 @@ export class ForkArenaEngine {
     const originalDefects = managed && findPresetById(race.preset_id)?.bug_summary;
     const contract = managed ? [
       !suffix && originalDefects && "Defects in the original snippet: " + originalDefects,
-      suffix && "The grader appends parseWhere(input, priority). Keep that call. Do not define or import parseWhere. It handles parentheses and NOT, then uses your priority(op) for AND and OR. Higher numbers bind tighter. Return executeQuery, priority and evaluate. Preserve the node fields in the snippet. Use true, false and null (UNKNOWN), never strings, for predicate results. Only true selects a row. Comparisons including != with either operand null yield UNKNOWN. NOT UNKNOWN is UNKNOWN. IS NULL and IS NOT NULL are explicit tests. Sort a copy. For example, [42, null, 8] must sort to [8, 42, null] ASC or [42, 8, null] DESC. Honor the next key for ties and otherwise preserve input order.",
+      suffix && [
+        "Keep executeQuery, priority and evaluate. The grader supplies parseWhere(input, priority). Do not redefine it.",
+        "Keep the same node fields. Higher priority binds tighter. AND binds before OR.",
+        "Predicates return true, false or null (UNKNOWN). Only true selects a row. Any comparison with null, including !=, is UNKNOWN. NOT UNKNOWN remains UNKNOWN. IS NULL is a separate test.",
+        "Sort a copy. Values already have the right type. Compare numbers as numbers and strings as strings, without conversion.",
+        "NULLS LAST means [42, null, 8] becomes [8, 42, null] ASC or [42, 8, null] DESC. The position of a missing value is independent of sort direction. On ties consider the next key, then preserve original order.",
+      ].join("\n"),
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
         : "Keep the public Python API and signatures. Use concise standard-library code.",
@@ -939,15 +955,7 @@ export class ForkArenaEngine {
     try {
       for (let attempt = 1; attempt <= lane.max_attempts; attempt += 1) {
         signal.throwIfAborted();
-        lane.attempt = attempt;
-        if (attempt > 1) {
-          lane.exit_code = null;
-          lane.exec_ms = null;
-          // Keep both test traces in the log. The receipt describes the latest patch.
-          lane.stdout = "";
-          lane.stderr = "";
-        }
-        updateStatus(attempt === 1 ? "thinking" : "retrying");
+        if (attempt === 1) updateStatus("thinking");
         appendLog(
           "system",
           managed ? `${strategy.label} · ${race.model} · turn ${attempt}/${MAX_ATTEMPTS}`
@@ -1061,12 +1069,31 @@ export class ForkArenaEngine {
           /(?:\b(?:FAIL(?:ED)?|ERROR|AssertionError|SyntaxError)\b|^not ok |^✖ |[#ℹ]\s+fail\s+[1-9])/m.test(execRes.stdout + "\n" + execRes.stderr);
         if (attempt < lane.max_attempts && (!managed || (failedCheck && remaining >= 20_000))) {
           appendLog("retry", `${failSummary}. Feeding failure trace back for retry 2/${MAX_ATTEMPTS}...`);
-          this.#emit(race.id, "lane.retry", {
-            lane_id: lane.id,
-            lane_index: lane.lane_index,
-            attempt: attempt + 1,
-            reason: failSummary,
-          });
+          // Save the actual file tested, including any shared parser. Commit
+          // both the snapshot and the empty second attempt before notifying
+          // readers, even if the next turn never produces a candidate.
+          const counts = readSuiteResult(race.language, suiteSize(race.language, race.test_code),
+            execRes.stdout + "\n" + execRes.stderr);
+          lane.first_attempt = {
+            sandbox_id: lane.sandbox_id,
+            candidate_code: candidateCode,
+            diff_text: diffRes.diff,
+            diff_additions: lane.diff_additions,
+            diff_deletions: lane.diff_deletions,
+            exit_code: lane.exit_code,
+            exec_ms: lane.exec_ms,
+            infer_ms: lane.infer_ms,
+            reported_count: counts.reportedCount,
+            passed_count: counts.passedCount,
+            failed_count: counts.failedCount,
+          };
+          lane.attempt = attempt + 1;
+          lane.sandbox_id = sandboxId;
+          lane.exit_code = lane.exec_ms = null;
+          lane.candidate_code = lane.diff_text = null;
+          lane.diff_additions = lane.diff_deletions = 0;
+          lane.stdout = lane.stderr = "";
+          updateStatus("retrying", failSummary);
           messages = buildRetryMessages({
             initialMessages,
             previousCode: proposal,

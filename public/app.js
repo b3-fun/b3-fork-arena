@@ -51,6 +51,7 @@ const state = {
   diffMode: "split",
   modalDiffMode: "split",
   modalLaneId: null,
+  modalAttempt: "latest",
   eventSource: null,
   sseConnected: false,
   sseFallbackStartTimer: null,
@@ -129,6 +130,7 @@ const els = {
   diffDialog: document.getElementById("diff-dialog"),
   diffDialogEyebrow: document.getElementById("diff-dialog-eyebrow"),
   diffDialogTitle: document.getElementById("diff-dialog-title"),
+  attemptPicker: document.getElementById("attempt-picker"),
   diffDialogMeta: document.getElementById("diff-dialog-meta"),
   diffDialogBody: document.getElementById("diff-dialog-body"),
   btnModalCopy: document.getElementById("btn-modal-copy"),
@@ -828,10 +830,13 @@ function coalesceLaneBlocks(lane) {
     }
   }
 
-  let activeBlocks = mergedBlocks;
-  if (mergedBlocks.length > 0) {
+  // A second turn can be in progress or fail before returning any source.
+  // Its checks must never include the first attempt's test output.
+  const retryAt = mergedBlocks.findLastIndex(block => block.stream === "retry");
+  let activeBlocks = mergedBlocks.slice(retryAt + 1);
+  if (activeBlocks.length > 0) {
     let lastAttemptStart = -1;
-    for (let i = mergedBlocks.length - 1; i >= 0; i -= 1) {
+    for (let i = mergedBlocks.length - 1; i > retryAt; i -= 1) {
       if (mergedBlocks[i].stream === "system" && /^Model responded in|^Attempt \d+/i.test(mergedBlocks[i].text.trim())) {
         lastAttemptStart = i;
         if (/^Model responded in/i.test(mergedBlocks[i].text.trim())) break;
@@ -869,6 +874,7 @@ function parseLaneTestResults(lane, activeLines) {
   let durationText = null;
   let declaredTotal = null;
   let errorHint = null;
+  let failureDetails = false;
 
   for (const { text } of activeLines) {
     const trimmed = text.trim();
@@ -892,7 +898,9 @@ function parseLaneTestResults(lane, activeLines) {
 
     // 2. Node --test spec output
     const nodeSpecMatch = /^([✔✓✖✕])\s+(.+?)(?:\s+\(([0-9.]+\s*(?:ms|s))\))?$/.exec(trimmed);
-    if (nodeSpecMatch) {
+    // The spec reporter repeats failed test names below the summary.
+    if (/^✖ failing tests:/.test(trimmed)) failureDetails = true;
+    if (nodeSpecMatch && !failureDetails) {
       const mark = nodeSpecMatch[1];
       const status = mark === "✔" || mark === "✓" ? "pass" : "fail";
       checks.push({
@@ -929,7 +937,7 @@ function parseLaneTestResults(lane, activeLines) {
       continue;
     }
 
-    if (!errorHint && /^(?:AssertionError|TypeError|ValueError|SyntaxError|ReferenceError|Error):/i.test(trimmed)) {
+    if (!errorHint && /^(?:AssertionError|TypeError|ValueError|SyntaxError|ReferenceError|Error)(?: \[[^\]]+\])?:/i.test(trimmed)) {
       errorHint = trimmed;
     }
   }
@@ -1242,7 +1250,7 @@ function renderRace(race) {
 }
 
 function renderLaneCardHtml(lane, race, scale, expanded) {
-  const classes = ["lane-col", lane.is_winner ? "is-winner" : ""].filter(Boolean).join(" ");
+  const classes = B3UI.cn("lane-col", lane.is_winner && "is-winner");
   const isPass = lane.status === "passed";
   const isFail = lane.status === "failed" || lane.status === "error" || (lane.exit_code !== null && lane.exit_code !== 0);
   const termToneClass = isFail ? " is-fail-output" : isPass ? " is-pass-output" : "";
@@ -1477,41 +1485,80 @@ function syncModalDiffButtons(mode) {
   }
 }
 
+// Original runs predate saved attempts. Keep their complete log and latest patch.
+function inspectedAttempt(lane) {
+  if (!lane?.first_attempt) return lane;
+  const first = state.modalAttempt === "first";
+  const boundary = lane.logs.findIndex(entry => entry.stream === "retry");
+  const logs = boundary < 0 ? (first ? [] : lane.logs) :
+    first ? lane.logs.slice(0, boundary + 1) : lane.logs.slice(boundary + 1);
+  if (first) {
+    return { ...lane, ...lane.first_attempt, attempt: 1, is_winner: false,
+      status: "failed", logs };
+  }
+  const spent = lane.first_attempt.infer_ms;
+  // The lane receipt reports cumulative inference across both attempts.
+  const infer_ms = lane.candidate_code && lane.infer_ms != null && spent != null
+    ? Math.max(0, lane.infer_ms - spent) : null;
+  return { ...lane, infer_ms, logs };
+}
+
+function syncAttemptPicker(lane) {
+  const picker = els.attemptPicker;
+  picker.hidden = !lane.first_attempt;
+  if (picker.hidden) return;
+  const results = testAttempts(lane);
+  const parsed = parseLaneTestResults(lane, coalesceLaneBlocks(lane).activeLines);
+  const first = lane.first_attempt;
+  const counts = [
+    first.passed_count != null && first.reported_count > 0 ? `${first.passed_count}/${first.reported_count}` : null,
+    lane.exit_code != null && parsed.checks.length ? `${parsed.passedCount}/${parsed.checks.length}` : null,
+  ];
+  [...picker.children].forEach((button, i) => {
+    const label = i ? "Retry" : "First";
+    const outcome = results[i] || "Pending";
+    button.textContent = `${label} · ${counts[i] || outcome}`;
+    button.dataset.tone = outcome === "Pass" ? "pass" : outcome === "Pending" ? "pending" : "fail";
+    button.setAttribute("aria-label", `${label} attempt · ${outcome}${counts[i] ? " · " + counts[i] + " passed" : ""}`);
+    button.setAttribute("aria-pressed", String(state.modalAttempt === button.dataset.attempt));
+  });
+}
+
 function openDiffDialog(laneId) {
   const race = state.currentRace;
-  if (!race) return;
-  const lane = race.lanes.find((l) => l.id === laneId);
+  const lane = race?.lanes.find(l => l.id === laneId);
   if (!lane) return;
-
-  state.modalLaneId = lane.id;
-  if (!lane.candidate_code) {
-    state.modalDiffMode = "raw";
-    syncModalDiffButtons("raw");
+  if (!els.diffDialog.open || state.modalLaneId !== laneId) state.modalAttempt = "latest";
+  state.modalLaneId = laneId;
+  const view = inspectedAttempt(lane);
+  syncAttemptPicker(lane);
+  if (!view.candidate_code) state.modalDiffMode = "raw";
+  syncModalDiffButtons(state.modalDiffMode);
+  for (const button of els.diffDialog.querySelectorAll("[data-modal-diff-mode]")) {
+    button.disabled = !view.candidate_code && button.dataset.modalDiffMode !== "raw";
   }
-  els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${lane.is_winner ? "First pass" : lane.status}`;
+  els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${view.is_winner ? "First pass" : view.status}`;
   els.diffDialogTitle.textContent = `${lane.strategy_label} — ${race.title}`;
+  const sandbox = view.sandbox_id;
   els.diffDialogMeta.innerHTML = `
-    <span>Sandbox <strong class="mono">${escapeHtml(lane.sandbox_id || "—")}</strong></span>
+    ${sandbox ? `<span title="${escapeHtml(sandbox)}">VM <strong class="mono">${escapeHtml(formatShortSandbox(sandbox))}</strong></span>` : ""}
     ${race.solver === "harness" ? "<span>Managed harness</span>" : `<span>Temp <strong>T=${escapeHtml(lane.temperature)}</strong></span>`}
-    <span>Attempt <strong>${lane.attempt}/${lane.max_attempts}</strong></span>
-    <span>${race.solver === "harness" ? "Turn" : "Infer"} <strong>${escapeHtml(formatMs(lane.infer_ms))}</strong></span>
-    <span>Tests <strong>${escapeHtml(formatMs(lane.exec_ms))}</strong></span>
-    <span>Total <strong>${escapeHtml(formatMs(lane.total_ms))}</strong></span>
+    ${lane.first_attempt ? "" : `<span>Attempt <strong>${lane.attempt}/${lane.max_attempts}</strong></span>`}
+    <span>${race.solver === "harness" ? "Turn" : "Infer"} <strong>${escapeHtml(formatMs(view.infer_ms))}</strong></span>
+    <span>Tests <strong>${escapeHtml(formatMs(view.exec_ms))}</strong></span>
+    <span>Lane total <strong>${escapeHtml(formatMs(lane.total_ms))}</strong></span>
   `;
-  els.btnModalCopy.disabled = !lane.candidate_code;
+  els.btnModalCopy.disabled = !view.candidate_code;
   renderModalDiffBody();
   if (!els.diffDialog.open) els.diffDialog.showModal();
 }
 
 function renderModalDiffBody() {
   const race = state.currentRace;
-  if (!race || !state.modalLaneId) return;
-  const lane = race.lanes.find((l) => l.id === state.modalLaneId);
-  if (!lane) return;
+  const view = inspectedAttempt(race?.lanes.find(l => l.id === state.modalLaneId));
+  if (!view) return;
   els.diffDialogBody.innerHTML = `<div class="diff-viewport" style="max-height:none">${buildDiffMarkup(
-    race.source_code,
-    lane,
-    state.modalDiffMode,
+    race.source_code, view, state.modalDiffMode,
   )}</div>`;
 }
 
@@ -1955,12 +2002,26 @@ function attachRaceStream(raceId, run) {
     renderRace(state.currentRace);
   });
 
+  es.addEventListener("lane.retry", (e) => {
+    if (!markSseAlive()) return;
+    const data = parseData(e)?.payload;
+    const lane = state.currentRace?.lanes.find(l => l.id === data?.lane_id);
+    if (!lane || !data.first_attempt || lane.attempt >= data.attempt ||
+        lane.status === "passed" || lane.status === "failed") return;
+    Object.assign(lane, {
+      first_attempt: data.first_attempt, attempt: data.attempt, status: "retrying",
+      sandbox_id: data.sandbox_id, candidate_code: null, diff_text: null,
+      diff_additions: 0, diff_deletions: 0, exec_ms: null, exit_code: null, stdout: "", stderr: "",
+    });
+    renderRace(state.currentRace);
+  });
+
   es.addEventListener("lane.status", (e) => {
     if (!markSseAlive()) return;
     const ev = parseData(e);
     if (!ev || !state.currentRace) return;
     const lane = state.currentRace.lanes.find((l) => l.id === ev.payload.lane_id);
-    if (!lane) return;
+    if (!lane || ev.payload.attempt < lane.attempt) return;
     const isAlreadyTerminal = lane.status === "passed" || lane.status === "failed";
     const incomingTerminal = ev.payload.status === "passed" || ev.payload.status === "failed";
     const nextStatus = isAlreadyTerminal && !incomingTerminal ? lane.status : ev.payload.status;
@@ -2000,7 +2061,8 @@ function attachRaceStream(raceId, run) {
       if (status) status.textContent = laneDetail(lane);
       raceObserver?.record(state.currentRace);
     }
-    if (els.diffDialog.open && state.modalLaneId === lane.id && state.modalDiffMode === "raw") renderModalDiffBody();
+    if (els.diffDialog.open && state.modalLaneId === lane.id && state.modalDiffMode === "raw"
+        && state.modalAttempt !== "first") renderModalDiffBody();
     appendLogDomOnly(lane.id, ev.payload.entry);
   });
 
@@ -2473,8 +2535,16 @@ function bindEvents() {
     if (state.activeDiffLaneId) openDiffDialog(state.activeDiffLaneId);
   });
 
+  els.attemptPicker.addEventListener("click", (e) => {
+    const button = e.target.closest("[data-attempt]");
+    if (!button || button.dataset.attempt === state.modalAttempt) return;
+    state.modalAttempt = button.dataset.attempt;
+    openDiffDialog(state.modalLaneId);
+    els.diffDialogBody.scrollTop = 0;
+  });
+
   els.btnModalCopy.addEventListener("click", () => {
-    const lane = state.currentRace?.lanes.find((l) => l.id === state.modalLaneId);
+    const lane = inspectedAttempt(state.currentRace?.lanes.find(l => l.id === state.modalLaneId));
     if (lane?.candidate_code) void copyText(lane.candidate_code, "Patched source copied");
   });
 

@@ -398,12 +398,12 @@ export function executeQuery(rows, query = {}) {
   if (Array.isArray(query.orderBy) && query.orderBy.length > 0) {
     result.sort((a, b) => {
       for (const spec of query.orderBy) {
-        const dir = (spec.direction || "ASC").toUpperCase() === "DESC" ? -1 : 1;
-        // BUG: string coercion sorts 10 before 2 and mishandles null ordering
+        // BUG: string coercion sorts 10 before 2 and loses the distinction between null and "".
         const av = String(a[spec.column] ?? "");
         const bv = String(b[spec.column] ?? "");
-        if (av < bv) return -1 * dir;
-        if (av > bv) return 1 * dir;
+        const descending = (spec.direction || "ASC").toUpperCase() === "DESC";
+        if (av < bv) return descending ? 1 : -1;
+        if (av > bv) return descending ? -1 : 1;
       }
       return 0;
     });
@@ -547,7 +547,8 @@ test("AND binds tighter than OR, parentheses and NOT work", () => {
     where: "team = 'core' OR team = 'infra' AND score > 50",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
-  assert.deepEqual(precedence.map((r) => r.id), [1, 2]);
+  assert.deepEqual(precedence.map((r) => r.id), [1, 2],
+    "The score condition belongs to the infra branch. AND binds more tightly than OR.");
 
   const grouped = executeQuery(ROWS, {
     where: "(team = 'core' OR team = 'ml') AND NOT (score = 20)",
@@ -616,6 +617,16 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
   );
   assert.deepEqual(ROWS, snapshot, "Sorting must leave the original row order unchanged.");
 
+  // Isolate sorting from pagination so a misplaced row cannot look like an offset bug.
+  const descending = executeQuery(ROWS, {
+    orderBy: [{ column: "score", direction: "DESC" }],
+  });
+  assert.deepEqual(
+    descending.map((r) => r.score),
+    [100, 50, 20, 20, 9, null],
+    "ASC, secondary keys and non-mutation passed. Check DESC with nulls last before pagination.",
+  );
+
   const paged = executeQuery(ROWS, {
     orderBy: [{ column: "score", direction: "DESC" }],
     offset: 1,
@@ -624,7 +635,7 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
   assert.deepEqual(
     paged.map((r) => r.id),
     [5, 2],
-    "DESC keeps nulls last. Preserve input order for ties, then apply offset and limit.",
+    "Full ASC and DESC orders passed. Check stable ties and pagination.",
   );
 });
 `,

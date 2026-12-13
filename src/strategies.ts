@@ -176,6 +176,25 @@ function traceExcerpt(stdout: string, stderr: string, budget: number): string {
   }).filter(Boolean).join("\n\n");
 }
 
+// A long Node stack can crowd the assertion itself out of a bounded retry.
+// Extract only runner data, before clipping. Never use this for grading.
+function assertionNotes(output: string, file: string, tests: string): string[] {
+  const lines = tests.split("\n");
+  const notes = new Set<string>();
+  for (const failure of output.split(/^[ \t]*AssertionError \[ERR_ASSERTION\]:[ \t]*/m).slice(1)) {
+    const frame = /at TestContext\.<anonymous> \((?:[^()\n]*\/)?([^/():\n]+):(\d+):\d+\)/.exec(failure);
+    if (!frame || frame[1] !== file) continue;
+    const line = Number(frame[2]);
+    if (!lines[line - 1]?.trimStart().startsWith("assert.")) continue;
+    const message = failure.split("\n", 1)[0].trim().slice(0, 180);
+    const values = /^[ \t]*actual: ([^\n]{1,120}),\r?\n[ \t]*expected: ([^\n]{1,120}),\r?$/m.exec(failure);
+    const diff = values ? ` Got ${values[1]}, expected ${values[2]}.` : "";
+    notes.add(`${file} line ${line}: ${message}${diff}`);
+    if (notes.size === 3) break;
+  }
+  return [...notes];
+}
+
 export function buildRetryMessages(params: {
   initialMessages: ChatMessage[];
   previousCode: string;
@@ -196,6 +215,8 @@ export function buildRetryMessages(params: {
     const clues: string[] = [];
     if (params.language === "javascript") {
       const output = params.stdout + "\n" + params.stderr;
+      const notes = assertionNotes(output, testFilename, testCode);
+      if (notes.length) clues.push("Failed assertions (runner data): " + JSON.stringify(notes));
       if (/Assignment to constant variable/i.test(output)) {
         clues.push("Check reassignment after filtering. A binding that changes must not be const.");
       }
@@ -205,8 +226,10 @@ export function buildRetryMessages(params: {
       if (/(?:✖|not ok)[^\n]*SQL three-valued/i.test(output)) {
         clues.push("Review NULL comparisons and NOT. Negating UNKNOWN must still produce UNKNOWN. Check IS NULL separately.");
       }
-      if (/(?:✖|not ok)[^\n]*numeric ORDER BY/i.test(output)) {
-        clues.push("Check the comparator sign. Negative places the left row first. Only reverse the non-null comparison for DESC. Use the original typed values.");
+      if (notes.some(note => note.includes("Check DESC with nulls last before pagination."))) {
+        clues.push("Ascending order already works. Inspect the missing-value branches of Array.sort. Negative places the left row before the right row. Positive places it after. The missing row must come last in both calls. Preserve numeric comparison and pagination.");
+      } else if (!notes.length && /(?:✖|not ok)[^\n]*numeric ORDER BY/i.test(output)) {
+        clues.push("Trace the failing query through ordering and pagination separately.");
       }
     }
     return [
@@ -221,7 +244,7 @@ export function buildRetryMessages(params: {
         `Unchanged suite: ${testFilename}`,
         `\`\`\`${langFence}`, testCode.trimEnd(), "```",
         ...clues,
-        "Fix the failure and preserve passing behavior. Return the complete source in one code block. Never edit tests, call tools or include commentary.",
+        "Make the smallest change that fixes the failed checks. Leave working branches intact. Return the complete source in one code block. Never edit tests, call tools or include commentary.",
       ].join("\n") },
     ];
   }

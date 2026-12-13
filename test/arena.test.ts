@@ -440,7 +440,8 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
       stderr:noise + "\nTypeError: Assignment to constant variable.\n" + noise,
       managed:{title:"Query", contract:"Keep the API", testFilename:"test.mjs", testCode:"test('unchanged', check);"},
     }).at(-1)!.content;
-    assert.match(task, /comparator sign/);
+    assert.match(task, /ordering and pagination separately/);
+    assert.doesNotMatch(task, /comparator sign/);
     assert.match(task, /Negating UNKNOWN/);
     assert.match(task, /must not be const/);
     assert.ok(task.length < 3400);
@@ -1349,7 +1350,41 @@ describe("Mini SQL repair fixture", () => {
     assert.equal(repairRegion(null, preset.source_code).snippet, preset.source_code);
   });
 
-  it("starts with three genuine assertion failures in the unchanged shared suite", () => {
+  it("locates descending null placement before pagination even when both ends of a runner log are noisy", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-desc-"));
+    try {
+      const broken = DEMO_REFERENCE_SOLUTIONS[preset.id]
+        .replace("if (aNull) return 1;", "if (aNull) return dir;")
+        .replace("if (bNull) return -1;", "if (bNull) return -dir;");
+      fs.writeFileSync(path.join(dir, preset.source_filename), broken);
+      fs.writeFileSync(path.join(dir, preset.test_filename), preset.test_code);
+      const env = { ...process.env };
+      delete env.NODE_TEST_CONTEXT;
+      const child = spawnSync(process.execPath, ["--test", "--test-reporter=spec", preset.test_filename], {
+        cwd: dir, env, encoding: "utf8", timeout: 5000,
+      });
+      assert.equal(child.status, 1, child.stderr);
+      const trace = child.stdout + "\n" + child.stderr;
+      assert.equal(readSuiteResult("javascript", 3, trace).passedCount, 2);
+      const noise = "x".repeat(5000);
+      const task = (testFilename: string) => buildRetryMessages({
+        initialMessages:[{role:"system", content:"No tools"}], previousCode:broken,
+        language:"javascript", sourceFilename:preset.source_filename, exitCode:1,
+        stdout:noise + "\n" + trace + "\n" + noise, stderr:"",
+        managed:{title:preset.title, contract:"Keep the API", testFilename, testCode:preset.test_code},
+      }).at(-1)!.content;
+      const prompt = task(preset.test_filename);
+      assert.match(prompt, /test_solution\.mjs line \d+: ASC, secondary keys and non-mutation passed/);
+      assert.match(prompt, /Got \[ null, 100, 50, 20, 20, 9 \], expected \[ 100, 50, 20, 20, 9, null \]/);
+      assert.match(prompt, /Ascending order already works/);
+      assert.doesNotMatch(prompt, /comparator sign/);
+      assert.doesNotMatch(task("other.mjs"), /Failed assertions \(runner data\)/);
+    } finally {
+      fs.rmSync(dir, {recursive:true, force:true});
+    }
+  });
+
+  it("starts with three genuine assertion failures in the shared suite", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-sql-"));
     try {
       fs.writeFileSync(path.join(dir, preset.source_filename), preset.source_code);
@@ -1392,4 +1427,107 @@ describe("Mini SQL repair fixture", () => {
       assert.throws(() => parseWhere(invalid, priority), SyntaxError);
     }
   });
+});
+
+it("persists first attempts while grading only the latest patch, including an interrupted retry", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-arena-attempts-"));
+  const config = loadConfig({ DATA_DIR:dir, DEMO_MODE:"0" });
+  let db = new ArenaDB(config.dbPath);
+  const files = new Map<string, string>();
+  let sequence = 0;
+  const client: import("../src/b3iq.ts").B3IQClient = {
+    async createSandbox() { return {sandbox:{id:"base", status:"running"}, duration_ms:1}; },
+    async forkSandbox(_base, count) {
+      // Exercise on-demand forks so attempt 2 has a different VM.
+      if (count > 1) throw new B3IQError(429, "concurrency_limited", "Use one slot", {
+        limit:{id:"org_sandboxes", limit:2, current:1, unit:"sandboxes"},
+      });
+      return {sandboxes:[{id:"vm_"+ ++sequence, status:"running"}], duration_ms:1, server_timing:[]};
+    },
+    async writeFile(id, file, body) {
+      if (file.endsWith("/solution.mjs")) files.set(id, body);
+    },
+    async deleteSandbox() {},
+    async chatCompletion({messages}) {
+      const retry = messages.length > 2;
+      if (retry && messages[0].content.includes("Strategy 2")) throw new Error("No second patch");
+      return {
+        content: retry ? "export const answer = 2;" : "export const answer = 1;",
+        duration_ms:retry ? 5 : 3, model:"fixture", prompt_tokens:1, completion_tokens:1,
+      };
+    },
+    async execCommand(id, _cmd, options) {
+      const first = files.get(id)!.includes("answer = 1");
+      const stdout = first ? "# tests 3\n# pass 2\n# fail 1\n" : "# tests 3\n# pass 0\n# fail 3\n";
+      options.onStdout?.(stdout);
+      return {exit_code:1, signal:null, timed_out:false, stdout, stderr:"", duration_ms:first ? 12 : 14};
+    },
+  };
+  const engine = new ForkArenaEngine(config, db, client);
+  try {
+    const { race, completion } = engine.launchRace({
+      title:"Repair snapshot", language:"javascript", fork_count:2, source_code:"export const answer = 0;\n",
+      test_code:"test('a', check);\ntest('b', check);\ntest('c', check);\n",
+    });
+    const retries: Array<{event: unknown; pending: RaceRecord["lanes"][number]}> = [];
+    const unsubscribe = engine.subscribe(race.id, ({type, payload}) => {
+      if (type === "lane.retry") retries.push({
+        event: payload.first_attempt,
+        pending: db.getRace(race.id)!.lanes[Number(payload.lane_index)],
+      });
+    });
+    await completion;
+    unsubscribe();
+    assert.equal(retries.length,2);
+    db.close();
+    db = new ArenaDB(config.dbPath);
+    const saved = db.getRace(race.id)!;
+    assert.equal(saved.winner_lane_id,null);
+    assert.equal(saved.status,"failed");
+    for (const {event, pending} of retries) {
+      assert.equal(pending.status,"retrying");
+      assert.equal(pending.attempt,2);
+      assert.equal(pending.candidate_code,null);
+      assert.equal(pending.exit_code,null);
+      assert.equal(pending.sandbox_id,null);
+      const first = saved.lanes[pending.lane_index].first_attempt!;
+      assert.deepEqual(pending.first_attempt,event);
+      assert.deepEqual(first,event);
+      assert.equal(files.get(first.sandbox_id!), first.candidate_code);
+      assert.match(first.diff_text,/\+export const answer = 1;/);
+      assert.deepEqual([first.exec_ms, first.infer_ms, first.exit_code], [12,3,1]);
+      assert.deepEqual([first.reported_count, first.passed_count, first.failed_count], [3,2,1]);
+      assert.ok(!("logs" in first) && !("stdout" in first) && !("stderr" in first));
+    }
+    const [regressed, stopped] = saved.lanes;
+    assert.notEqual(regressed.sandbox_id,regressed.first_attempt!.sandbox_id);
+    assert.match(regressed.candidate_code!, /answer = 2/);
+    assert.match(regressed.stdout, /# fail 3/);
+    assert.doesNotMatch(regressed.stdout, /# fail 1/);
+    assert.equal(regressed.exec_ms,14);
+    assert.equal(stopped.status,"failed");
+    assert.equal(stopped.error_message,"No second patch");
+    assert.equal(stopped.diff_text,null);
+    assert.equal(stopped.candidate_code,null);
+    assert.equal(stopped.diff_additions + stopped.diff_deletions,0);
+    assert.equal(stopped.exit_code,null);
+    assert.equal(stopped.exec_ms,null);
+    assert.equal(stopped.stdout,"");
+
+    // Reopen the same fixture with the old schema. No historical patch can
+    // be inferred from logs or silently substituted for the latest one.
+    db.close();
+    const {DatabaseSync} = await import("node:sqlite");
+    const old = new DatabaseSync(config.dbPath);
+    old.exec("ALTER TABLE lanes DROP COLUMN first_attempt_json");
+    old.close();
+    db = new ArenaDB(config.dbPath);
+    const legacy = db.getRace(race.id)!;
+    assert.equal(legacy.lanes[0].first_attempt,null);
+    assert.equal(legacy.lanes[0].candidate_code,regressed.candidate_code);
+  } finally {
+    await engine.shutdown();
+    db.close();
+    fs.rmSync(dir,{recursive:true, force:true});
+  }
 });

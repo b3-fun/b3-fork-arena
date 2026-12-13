@@ -1165,6 +1165,39 @@ dialog.arena-dialog::backdrop {
   margin-top: 2px;
 }
 
+#diff-dialog .dialog-toolbar {
+  flex-wrap: wrap;
+}
+
+#diff-dialog .b3-seg button:hover:not([aria-pressed="true"]):enabled {
+  color: var(--app-ptext);
+  background: var(--app-selected);
+}
+
+#attempt-picker button::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--app-gray-400);
+}
+
+#attempt-picker button[data-tone="pass"]::before { background: var(--hp4-live); }
+#attempt-picker button[data-tone="fail"]::before { background: var(--hp4-danger); }
+
+@media (max-width: 620px) {
+  #diff-dialog :is(.dialog-header, .dialog-toolbar, .dialog-meta-strip, .dialog-body) {
+    padding: 9px 12px;
+    gap: 6px 10px;
+  }
+  #diff-dialog .dialog-meta-strip { font-size: 12px; }
+  #diff-dialog .dialog-header h1 { overflow-wrap: anywhere; }
+  #diff-dialog .b3-seg { height: 38px; }
+  #diff-dialog .b3-seg button { padding-inline: 7px; }
+  #diff-dialog .b3-seg:has([data-modal-diff-mode]) { order: 2; width: 100%; }
+  #diff-dialog [data-modal-diff-mode] { flex: 1; }
+}
+
 .dialog-toolbar {
   display: flex;
   align-items: center;

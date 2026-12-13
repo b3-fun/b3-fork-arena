@@ -92,6 +92,7 @@ export class ArenaDB {
         stdout TEXT NOT NULL DEFAULT '',
         stderr TEXT NOT NULL DEFAULT '',
         logs_json TEXT NOT NULL DEFAULT '[]',
+        first_attempt_json TEXT,
         error_message TEXT,
         is_winner INTEGER NOT NULL DEFAULT 0,
         started_at TEXT,
@@ -102,6 +103,9 @@ export class ArenaDB {
       CREATE INDEX IF NOT EXISTS idx_lanes_race_id ON lanes(race_id, lane_index);
       CREATE INDEX IF NOT EXISTS idx_lanes_strategy ON lanes(strategy_id, status, is_winner);
     `);
+    if (!this.#db.prepare("SELECT name FROM pragma_table_info('lanes') WHERE name='first_attempt_json'").get()) {
+      this.#db.exec("ALTER TABLE lanes ADD COLUMN first_attempt_json TEXT");
+    }
     if (!this.#db.prepare("SELECT name FROM pragma_table_info('races') WHERE name='brief'").get()) {
       this.#db.exec("ALTER TABLE races ADD COLUMN brief TEXT NOT NULL DEFAULT ''");
     }
@@ -141,13 +145,13 @@ export class ArenaDB {
         temperature, sandbox_id, status, attempt, max_attempts,
         infer_ms, exec_ms, total_ms, exit_code, prompt_tokens, completion_tokens,
         candidate_code, diff_text, diff_additions, diff_deletions,
-        stdout, stderr, logs_json, error_message, is_winner, started_at, finished_at
+        stdout, stderr, logs_json, first_attempt_json, error_message, is_winner, started_at, finished_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?
       )
     `);
 
@@ -210,6 +214,7 @@ export class ArenaDB {
           lane.stdout,
           lane.stderr,
           JSON.stringify(lane.logs),
+          lane.first_attempt ? JSON.stringify(lane.first_attempt) : null,
           lane.error_message,
           lane.is_winner ? 1 : 0,
           lane.started_at,
@@ -280,6 +285,10 @@ export class ArenaDB {
     if (patch.stdout !== undefined) setField("stdout", patch.stdout);
     if (patch.stderr !== undefined) setField("stderr", patch.stderr);
     if (patch.logs !== undefined) setField("logs_json", JSON.stringify(patch.logs));
+    if (patch.first_attempt) {
+      sets.push("first_attempt_json = COALESCE(first_attempt_json, ?)");
+      values.push(JSON.stringify(patch.first_attempt));
+    }
     if (patch.error_message !== undefined) setField("error_message", patch.error_message);
     if (patch.is_winner !== undefined) setField("is_winner", patch.is_winner ? 1 : 0);
     if (patch.started_at !== undefined) setField("started_at", patch.started_at);
@@ -559,11 +568,22 @@ function hydrateLane(row: Record<string, unknown>): LaneRecord {
     stdout: String(row.stdout ?? ""),
     stderr: String(row.stderr ?? ""),
     logs: parseJsonArray<LaneLogEntry>(row.logs_json),
+    first_attempt: parseFirstAttempt(row.first_attempt_json),
     error_message: row.error_message === null ? null : String(row.error_message),
     is_winner: Boolean(row.is_winner),
     started_at: row.started_at === null ? null : String(row.started_at),
     finished_at: row.finished_at === null ? null : String(row.finished_at),
   };
+}
+
+function parseFirstAttempt(raw: unknown): LaneRecord["first_attempt"] {
+  if (typeof raw !== "string") return null;
+  try {
+    const data = JSON.parse(raw);
+    return typeof data?.candidate_code === "string" && typeof data.diff_text === "string" ? data : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseJsonArray<T>(raw: unknown): T[] {

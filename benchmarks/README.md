@@ -18,6 +18,6 @@ The runner saves a numbered PNG per case and appends receipts to `results.jsonl`
 - `comparisonScore` awards a point when both requested lanes submit changes and complete the expected suite, including a legitimate failing result. A timeout, missing report or failure before the full suite runs leaves the comparison incomplete. `submitted` counts changed patches that reached a test exit.
 - `score` and `pass` require both conditions, confirmed cleanup, the same first pass in the browser and no browser errors. Simulations have null scores. A verified fix can still be useful when the other lane times out.
 
-Check `reportedCount`, `passedCount` and `failedCount` separately. A missing test count is null. The benchmark examines the final attempt, and the full race log retains earlier traces. These counts apply to the supplied suites only.
+Check `reportedCount`, `passedCount` and `failedCount` separately. A missing test count is null. The benchmark scores the final attempt. For new retries it also opens both attempts in the browser and checks their source, diff, VM identity and log separation against the receipt. The lane’s `first` field records the first test result and inspector check. These counts apply to the supplied suites only.
 
 Compare like execution modes using `mode` and `fallback`. `elapsedMs` includes polling and cleanup. `winnerMs` measures the first verified pass from the start of the lanes, before that test VM is released.

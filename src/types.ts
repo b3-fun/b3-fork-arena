@@ -55,7 +55,24 @@ export interface DiffStats {
   hunks: number;
 }
 
+// Immutable evidence from the first execution, present only when a repair
+// was attempted. Both attempts share the chronological log on the lane.
+export interface FirstAttempt {
+  sandbox_id: string | null;
+  candidate_code: string;
+  diff_text: string;
+  diff_additions: number;
+  diff_deletions: number;
+  exit_code: number | null;
+  exec_ms: number | null;
+  infer_ms: number | null;
+  passed_count: number | null;
+  reported_count: number | null;
+  failed_count: number | null;
+}
+
 export interface LaneRecord {
+  first_attempt?: FirstAttempt | null;
   id: string;
   race_id: string;
   lane_index: number;

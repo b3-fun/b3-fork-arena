@@ -420,13 +420,17 @@
           </form>
         </div>
         <div class="dialog-toolbar">
-          <div class="b3-seg" role="group" aria-label="Modal diff view mode">
-            <button type="button" class="active" data-modal-diff-mode="split" aria-pressed="true">Side-by-side</button>
-            <button type="button" data-modal-diff-mode="unified" aria-pressed="false">Unified</button>
-            <button type="button" data-modal-diff-mode="source" aria-pressed="false">Full source</button>
-            <button type="button" data-modal-diff-mode="raw" aria-pressed="false">Raw logs</button>
+          <div id="attempt-picker" class="b3-seg tabular-nums" role="group" aria-label="Patch attempt" hidden>
+            <button type="button" data-attempt="first" aria-pressed="false">First</button>
+            <button type="button" data-attempt="latest" aria-pressed="true">Retry</button>
           </div>
-          <button type="button" id="btn-modal-copy" class="b3-btn b3-btn-raised" data-size="sm">Copy patched code</button>
+          <div class="b3-seg" role="group" aria-label="Modal diff view mode">
+            <button type="button" class="active" data-modal-diff-mode="split" aria-pressed="true">Split</button>
+            <button type="button" data-modal-diff-mode="unified" aria-pressed="false">Unified</button>
+            <button type="button" data-modal-diff-mode="source" aria-pressed="false">Source</button>
+            <button type="button" data-modal-diff-mode="raw" aria-pressed="false">Logs</button>
+          </div>
+          <button type="button" id="btn-modal-copy" class="b3-btn b3-btn-raised" data-size="sm">Copy code</button>
         </div>
         <div id="diff-dialog-meta" class="dialog-meta-strip tabular-nums"></div>
         <div id="diff-dialog-body" class="dialog-body"></div>
