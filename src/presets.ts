@@ -198,20 +198,19 @@ def next_run(cron_expr: str, after: datetime) -> datetime:
     months = _parse_field(fields[3], 1, 12)
     dows = _parse_field(fields[4], 0, 6)  # BUG: rejects 7 for Sunday
 
-    # BUG: starts at 'after' instead of strictly after (next minute with seconds=0)
-    cur = after.replace(second=0, microsecond=0)
-    limit = cur + timedelta(days=366)  # BUG: misses leap day (4-year cycle)
-    while cur <= limit:
-        # BUG: Python weekday() has Monday=0..Sunday=6, not cron Sunday=0..Saturday=6
-        if (
-            cur.month in months
-            and cur.day in doms
-            and cur.weekday() in dows
-            and cur.hour in hours
-            and cur.minute in minutes
-        ):
-            return cur
-        cur += timedelta(minutes=1)
+    # Visit each calendar date once, then consider scheduled times in order.
+    start = after.replace(second=0, microsecond=0)
+    for offset in range(367):  # BUG: can stop before the next leap day
+        day = start + timedelta(days=offset)
+        if day.month not in months or day.day not in doms:
+            continue
+        if day.weekday() not in dows:  # BUG: Monday is 0 in Python, 1 in cron
+            continue
+        for hour in sorted(hours):
+            for minute in sorted(minutes):
+                candidate = day.replace(hour=hour, minute=minute)
+                if candidate >= start:  # BUG: includes the current minute
+                    return candidate
 
     raise ValueError("no matching schedule found")
 `,

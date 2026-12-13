@@ -434,14 +434,24 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
   it("identifies buried unittest failures from the current suite only", () => {
     const preset = PRESET_CHALLENGES.find(p => p.id === "cron-next-tick")!;
     const noise = "x".repeat(3200);
+    const suite = preset.test_code.split("\n");
+    const index = suite.findIndex(line => line.includes('next_run("0 0 * * 7"'));
+    assert.ok(index > 0);
     const task = buildRetryMessages({
       initialMessages:[{role:"system", content:"No tools"}], previousCode:"def next_run(): pass",
       language:"python", sourceFilename:preset.source_filename, exitCode:1, stdout:"",
-      stderr:noise + "\nERROR: test_sunday_zero_and_seven_aliases (test_solution.TestCronNextRun)\nFAIL: test_unknown\n" + noise,
+      stderr:[
+        noise, "ERROR: test_sunday_zero_and_seven_aliases (test_solution.TestCronNextRun)",
+        `  File "/workspace/arena/test_solution.py", line ${index+1}, in test_sunday_zero_and_seven_aliases`,
+        '    self.assertEqual("spoof", "skip")',
+        `  File "/workspace/arena/solution.py", line ${index}, in test_sunday_zero_and_seven_aliases`,
+        "FAIL: test_unknown", noise,
+      ].join("\r\n"),
       managed:{title:preset.title, contract:"Keep the API", testFilename:preset.test_filename, testCode:preset.test_code},
     }).at(-1)!.content;
     assert.match(task, /Failing unittest cases: test_sunday_zero_and_seven_aliases\./);
     assert.match(task, /both Sunday spellings/);
+    assert.equal(task.split("Failed checks from the suite: ")[1].split("\n")[0], JSON.stringify([suite[index].trim()]));
     assert.doesNotMatch(task, /test_unknown/);
     assert.ok(task.includes(preset.test_code.trim()));
   });
@@ -667,18 +677,28 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
         delete childEnv.NODE_TEST_CONTEXT;
 
         // 1. Buggy starter code MUST fail its unit test suite!
-        let buggyFailed = false;
-        try {
-          execFileSync(preset.test_command[0], preset.test_command.slice(1), {
-            cwd: tmpDir,
-            env: childEnv,
-            timeout: 2500,
-            stdio: "pipe",
-          });
-        } catch {
-          buggyFailed = true;
+        const starter = spawnSync(preset.test_command[0], preset.test_command.slice(1), {
+          cwd: tmpDir,
+          env: childEnv,
+          timeout: 2500,
+          encoding: "utf8",
+        });
+        // The DAG starter intentionally blocks on cycles. No other starter
+        // may satisfy this check by timing out or failing to launch.
+        if (preset.id === "dag-async-scheduler" && starter.error) {
+          assert.equal((starter.error as NodeJS.ErrnoException).code, "ETIMEDOUT");
+        } else {
+          assert.ifError(starter.error);
+          assert.equal(starter.status, 1, `Expected buggy preset ${preset.id} to fail tests`);
         }
-        assert.equal(buggyFailed, true, `Expected buggy preset ${preset.id} to fail tests`);
+        if (preset.id === "cron-next-tick") {
+          const trace = starter.stdout + "\n" + starter.stderr;
+          assert.equal(readSuiteResult("python", 5, trace).failedCount, 4);
+          for (const name of ["strictly_after_exact_match", "stepped_subrange_bounds",
+            "sunday_zero_and_seven_aliases", "year_rollover_and_leap_day"]) {
+            assert.match(trace, new RegExp(`^(?:FAIL|ERROR): test_${name} `, "m"));
+          }
+        }
 
         // 2. Reference solution MUST pass its unit test suite cleanly!
         const refCode = DEMO_REFERENCE_SOLUTIONS[preset.id];

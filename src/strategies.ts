@@ -217,14 +217,25 @@ export function buildRetryMessages(params: {
     if (params.language === "python") {
       // unittest names each failure again before its traceback, even when
       // verbose results were split across stdout and stderr.
-      const names = new Set();
+      const names = new Set<string>();
       for (const match of output.matchAll(/^(?:FAIL|ERROR): (test_\w{1,100})\b/gm)) {
         if (testCode.includes("def " + match[1] + "(")) names.add(match[1]);
         if (names.size >= 6) break;
       }
       if (names.size) clues.push("Failing unittest cases: " + [...names].join(", ") + ".");
+      // A single case can check several inputs. Only quote the original suite,
+      // never a line echoed by the candidate or a frame from its own file.
+      const lines = testCode.split("\n");
+      const assertions = new Set<string>();
+      for (const frame of output.matchAll(/^[ \t]*File "(?:[^"\n]*\/)?([^"\/\n]+)", line (\d+), in (test_\w+)\r?$/gm)) {
+        if (frame[1] !== testFilename || !names.has(frame[3])) continue;
+        const line = lines[Number(frame[2]) - 1]?.trim();
+        if (line?.startsWith("self.assert")) assertions.add(line.slice(0, 200));
+        if (assertions.size >= 3) break;
+      }
+      if (assertions.size) clues.push("Failed checks from the suite: " + JSON.stringify([...assertions]));
       if (names.has("test_sunday_zero_and_seven_aliases")) {
-        clues.push("Trace both Sunday spellings through field validation and weekday matching. Neither should be rejected or select a different day. Keep the other fields' ranges intact.");
+        clues.push("After expanding weekday values, both Sunday spellings must produce the same set. Compare the date against that set once. Avoid a second check against the raw values. Preserve other field ranges.");
       }
     }
     if (params.language === "javascript") {
