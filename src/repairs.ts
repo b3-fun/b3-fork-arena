@@ -33,6 +33,12 @@ function declarations(source: string, py: boolean) {
   return functions;
 }
 
+export const calendarContract = [
+  "The grader supplies next_run, which visits dates in order. Do not write a calendar loop.",
+  "Return exactly (start, days, minutes, hours, doms, months, dows). The iterator accepts candidate >= start. Set start to the first whole minute strictly after the input. Allow enough days for leap years.",
+  "The last five values are sets. Expand weekdays in cron space 0..7, then convert to Python weekday numbers. Monday 1 becomes 0. Sunday 0 and Sunday 7 both become 6. Only convert weekdays.",
+].join(" ");
+
 // Only narrow a repair after a complete run and identifiable failed tests.
 // Mixed, unknown or setup failures retain the ordinary full-snippet retry.
 export function planRepair(preset: string | null, source: string, output: string,
@@ -52,8 +58,8 @@ export function planRepair(preset: string | null, source: string, output: string
       names = ["_parse_field"];
       context = "The scheduler calls _parse_field(expr, low, high) for each field. Bounds are inclusive. A step starts at the base range's first value and ends at its last. Validate each segment before expansion.";
     } else if (only("test_strictly_after_exact_match", "test_year_rollover_and_leap_day", "test_sunday_zero_and_seven_aliases")) {
-      names = ["next_run"];
-      context = "datetime and timedelta are imported. The existing _parse_field returns a set of allowed values for inclusive field bounds. Keep its calling convention.";
+      names = ["_schedule"];
+      context = calendarContract + " Keep the existing calls to _parse_field, which the grader preserves.";
     } else return null;
   } else {
     const failed = new Set([...output.matchAll(/^(?:✖ |not ok \d+ - )(AND binds tighter|SQL three-valued|numeric ORDER BY)/gm)].map(m => m[1]));

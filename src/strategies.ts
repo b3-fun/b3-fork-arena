@@ -111,11 +111,12 @@ export function readSuiteResult(language: SupportedLanguage, expected: number, o
   return {reportedCount, passedCount, failedCount, covered, complete: covered && passedCount === expected && failedCount === 0};
 }
 
-// Keep the common lexer/parser byte-identical across both managed lanes. The
-// editable snippet owns all query behavior, including operator precedence.
+// Keep shared traversal code byte-identical across both managed lanes.
+// The editable snippet owns every broken rule, including the search bounds.
 export function repairRegion(preset: string | null, source: string) {
-  const marker = "\n// --- Provided SQL parser (unchanged) ---";
-  const split = preset === "mini-sql-3vl" ? source.indexOf(marker) : -1;
+  const marker = preset === "mini-sql-3vl" ? "\n// --- Provided SQL parser (unchanged) ---"
+    : preset === "cron-next-tick" ? "\n# --- Provided calendar iterator (unchanged) ---" : null;
+  const split = marker ? source.indexOf(marker) : -1;
   if (split < 0) return { snippet: source, suffix: "" };
   return { snippet: source.slice(0, split), suffix: source.slice(split) };
 }

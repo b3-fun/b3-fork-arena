@@ -183,10 +183,9 @@ def _parse_field(expr: str, low: int, high: int) -> set[int]:
     return values
 
 
-def next_run(cron_expr: str, after: datetime) -> datetime:
-    """Return the earliest datetime strictly after 'after' matching 5-field cron.
-
-    Fields: minute(0-59) hour(0-23) dom(1-31) month(1-12) dow(0-7, 0 and 7 are Sunday).
+def _schedule(cron_expr: str, after: datetime):
+    """Compile five fields for next_run. Return the first eligible whole minute,
+    the search horizon in days and five sets. The iterator uses datetime.weekday().
     """
     fields = cron_expr.strip().split()
     if len(fields) != 5:
@@ -196,20 +195,26 @@ def next_run(cron_expr: str, after: datetime) -> datetime:
     hours = _parse_field(fields[1], 0, 23)
     doms = _parse_field(fields[2], 1, 31)
     months = _parse_field(fields[3], 1, 12)
-    dows = _parse_field(fields[4], 0, 6)  # BUG: rejects 7 for Sunday
+    dows = _parse_field(fields[4], 0, 6)  # BUG: cron aliases and Python weekday numbering
 
-    # Visit each calendar date once, then consider scheduled times in order.
-    start = after.replace(second=0, microsecond=0)
-    for offset in range(367):  # BUG: can stop before the next leap day
+    start = after.replace(second=0, microsecond=0)  # BUG: includes the current minute
+    days = 367  # BUG: can stop before the next leap day
+    return start, days, minutes, hours, doms, months, dows
+
+# --- Provided calendar iterator (unchanged) ---
+def next_run(cron_expr: str, after: datetime) -> datetime:
+    """Search from the inclusive lower bound, in calendar order."""
+    start, days, minutes, hours, doms, months, dows = _schedule(cron_expr, after)
+    for offset in range(min(days, (datetime.max.date() - start.date()).days + 1)):
         day = start + timedelta(days=offset)
         if day.month not in months or day.day not in doms:
             continue
-        if day.weekday() not in dows:  # BUG: Monday is 0 in Python, 1 in cron
+        if day.weekday() not in dows:
             continue
         for hour in sorted(hours):
             for minute in sorted(minutes):
                 candidate = day.replace(hour=hour, minute=minute)
-                if candidate >= start:  # BUG: includes the current minute
+                if candidate >= start:
                     return candidate
 
     raise ValueError("no matching schedule found")

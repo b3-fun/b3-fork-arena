@@ -72,7 +72,9 @@ const notices: Record<string, string> = {
 
 // Turn errors can contain request fragments. Only publish a known code,
 // an HTTP status if present and a locally written reason.
-function turnFailure(type: string, payload: Obj): string {
+export class HarnessExitedError extends Error {}
+
+function turnFailure(type: string, payload: Obj): Error {
   const receipt = object(payload.job ?? payload.session ?? payload);
   const error = object(receipt.error);
   const code = String(error.code ?? "");
@@ -107,7 +109,9 @@ function turnFailure(type: string, payload: Obj): string {
     : known ? reasons[code] : type === "job.canceled" || type === "harness.turn.interrupted"
       ? "The run stopped early" : "The harness returned no patch";
   const tag = [type,known ? code : "",/^[45]\d\d$/.test(status) ? "HTTP "+status : ""].filter(Boolean).join(" · ");
-  return `${reason} (${tag}). Try Strategies.`;
+  const message = `${reason} (${tag}). Try Strategies.`;
+  return code === "harness_exited" && (type === "harness.turn.failed" || type === "job.failed")
+    ? new HarnessExitedError(message) : new Error(message);
 }
 
 // Never publish a free-form tool name, arguments, output or native payload.
@@ -161,9 +165,9 @@ async function readTurn(response: Response, log: Log, onReceipt: (id:string) => 
       }
     }
     if (["job.failed", "job.canceled", "harness.turn.failed", "harness.turn.interrupted"].includes(type)) {
-      const message = turnFailure(type, value);
-      log(message);
-      throw new Error(message);
+      const error = turnFailure(type, value);
+      log(error instanceof HarnessExitedError ? "Coding process exited" : error.message);
+      throw error;
     }
     if (type === "harness.message") chunks += text(value);
     if (type === "harness.turn.completed") result = text(value.result) || text(value) || result;
@@ -277,7 +281,7 @@ export async function runHarness(
       res = (await request("Session events", "/v1/agents/sessions/"+receipt.id+"/events"))!;
     } else if (receipt.status === "succeeded" || receipt.status === "completed") {
       content = text(receipt.result);
-    } else throw new Error(turnFailure(receipt.status === "canceled" ? "job.canceled" : "job.failed", receipt));
+    } else throw turnFailure(receipt.status === "failed" ? "job.failed" : receipt.status === "canceled" ? "job.canceled" : "unknown", receipt);
   }
   if (res.headers.get("content-type")?.includes("text/event-stream")) {
     try {

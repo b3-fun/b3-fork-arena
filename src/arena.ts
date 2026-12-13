@@ -5,8 +5,8 @@ import type { B3IQClient, SandboxInfo } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
 import type { ArenaDB } from "./db.ts";
 import { createUnifiedDiff } from "./diff.ts";
-import { planRepair, type Repair } from "./repairs.ts";
-import { harnessStrategies, runHarness } from "./harness.ts";
+import { calendarContract, planRepair, type Repair } from "./repairs.ts";
+import { HarnessExitedError, harnessStrategies, runHarness } from "./harness.ts";
 import { findPresetById, runtimeSpecForLanguage } from "./presets.ts";
 import {
   buildInitialMessages,
@@ -918,16 +918,16 @@ export class ForkArenaEngine {
     };
 
     const { snippet, suffix } = repairRegion(managed ? race.preset_id : null, race.source_code);
-    if (suffix) appendLog("system", "Shared SQL parser · Comparing query implementations");
+    const sharedSQL = suffix && race.preset_id === "mini-sql-3vl";
+    if (suffix) appendLog("system", sharedSQL ? "Shared SQL parser · Comparing query implementations" : "Shared calendar iterator · Comparing scheduling rules");
     const originalDefects = managed && findPresetById(race.preset_id)?.bug_summary;
     const contract = managed ? [
-      !suffix && originalDefects && "Defects in the original snippet: " + originalDefects,
+      !sharedSQL && originalDefects && "Defects in the original snippet: " + originalDefects,
       race.preset_id === "cron-next-tick" && [
-        "Expand a stepped subrange from its own lower bound through its own upper bound. A wildcard uses the field bounds.",
-        "Keep the date loop and ordered times. The next match may be years away. Validate field ranges, step sizes and bounds before searching.",
-        "Weekdays use ISO numbering (Monday 1 through Sunday 7), with 0 accepted as an alias for Sunday. Expand the weekday field over 0..7 before normalizing. Python isoweekday() uses ISO numbering.",
+        "Implement _parse_field and _schedule only. Expand a stepped subrange from its own lower bound through its own upper bound. A wildcard uses the field bounds.",
+        calendarContract,
       ].join(" "),
-      suffix && [
+      sharedSQL && [
         "Keep executeQuery, compareValues, priority and evaluate. The grader supplies parseWhere(input, priority). Do not redefine it.",
         "Keep the same node fields. Higher priority binds tighter. AND binds before OR.",
         "Predicates return true, false or null (UNKNOWN). Only true selects a row. Any comparison with null, including !=, is UNKNOWN. NOT UNKNOWN remains UNKNOWN. IS NULL is a separate test.",
@@ -956,6 +956,16 @@ export class ForkArenaEngine {
     }
     let messages = initialMessages;
     let repair: Repair | null = null;
+    // A process can exit before a patch exists. Count turns separately from
+    // tested patches so a recovery uses the same budget as a normal repair.
+    let turns = 0;
+    const managedTurn = () => runHarness(
+      this.#config, lane.lane_index, `${race.id}_${++turns}`,
+      messages.map(m => m.content).join("\n\n"), note => {
+        appendLog("harness", note);
+        this.#db.updateLane(lane.id, {logs:lane.logs});
+      }, signal,
+    );
     let totalInferMs = 0;
     let promptTokens = 0;
     let completionTokens = 0;
@@ -973,18 +983,26 @@ export class ForkArenaEngine {
         await inferSemaphore.acquire(signal);
         let completion;
         try {
-          completion = managed
-            ? await runHarness(this.#config, lane.lane_index, `${race.id}_${attempt}`, messages.map(m => m.content).join("\n\n"), note => {
-                appendLog("harness", note);
-                this.#db.updateLane(lane.id, {logs:lane.logs});
-              }, signal)
-            : await this.#b3iq.chatCompletion({
-            model: race.model,
-            messages,
-            temperature: strategy.temperature,
-            max_tokens: 4096,
-            signal,
-          });
+          if (managed) {
+            const started = performance.now();
+            try {
+              completion = await managedTurn();
+            } catch (error) {
+              const left = budgetMs - (performance.now() - raceForkEnd);
+              if (!(error instanceof HarnessExitedError) || signal.aborted || turns >= lane.max_attempts || left < 20_000) throw error;
+              totalInferMs += performance.now() - started;
+              appendLog("harness", "Agent exited before returning a patch · Restarting with the final turn");
+              completion = await managedTurn();
+            }
+          } else {
+            completion = await this.#b3iq.chatCompletion({
+              model: race.model,
+              messages,
+              temperature: strategy.temperature,
+              max_tokens: 4096,
+              signal,
+            });
+          }
         } finally {
           inferSemaphore.release();
         }
@@ -1076,7 +1094,7 @@ export class ForkArenaEngine {
         const remaining = budgetMs - (performance.now() - raceForkEnd);
         const failedCheck = !execRes.timed_out && execRes.exit_code === 1 &&
           /(?:\b(?:FAIL(?:ED)?|ERROR|AssertionError|SyntaxError)\b|^not ok |^✖ |[#ℹ]\s+fail\s+[1-9])/m.test(execRes.stdout + "\n" + execRes.stderr);
-        if (attempt < lane.max_attempts && (!managed || (failedCheck && remaining >= 20_000))) {
+        if (attempt < lane.max_attempts && (!managed || (turns < lane.max_attempts && failedCheck && remaining >= 20_000))) {
           appendLog("retry", `${failSummary}. Feeding failure trace back for retry 2/${MAX_ATTEMPTS}...`);
           // Save the actual file tested, including any shared parser. Commit
           // both the snapshot and the empty second attempt before notifying
@@ -1124,7 +1142,9 @@ export class ForkArenaEngine {
             appendLog("system", `One repair allowed · ${Math.floor(remaining / 1000)}s left across repair and tests`);
           }
         } else {
-          if (managed && attempt === 1 && failedCheck && remaining < 20_000) {
+          if (managed && attempt === 1 && failedCheck && turns >= lane.max_attempts) {
+            appendLog("system", "No turns left after process recovery.");
+          } else if (managed && attempt === 1 && failedCheck && remaining < 20_000) {
             appendLog("system", "Repair skipped. Less than 20 seconds left.");
           }
           const totalMs = roundMs(performance.now() - raceForkEnd);

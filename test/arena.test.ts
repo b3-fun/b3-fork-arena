@@ -138,7 +138,8 @@ function createMockB3IQServer() {
         }
       }
       const fail = name === "sessions";
-      const source = fail ? "# INTENTIONAL_FAIL_ATTEMPT_1\ndef skipped(): pass" :
+      const badRecovery = name.includes("claude-code") && policy.failure === "exit-bad-patch";
+      const source = (fail || badRecovery) ? "# INTENTIONAL_FAIL_ATTEMPT_1\ndef skipped(): pass" :
         (policy.failure === "missing" ? "# EMPTY_REPORT\n" : "") + DEMO_REFERENCE_SOLUTIONS["token-bucket-race"];
       res.writeHead(200,{"content-type":"text/event-stream"});
       res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
@@ -157,7 +158,10 @@ function createMockB3IQServer() {
           ["harness.model.completed", {message:"PRIVATE_FAILURE"}],
         ]) res.write("event: session.output\ndata: "+JSON.stringify({data:{type,data}})+"\n\n");
       }
-      if (policy.failure === "turn") {
+      if (policy.failure.startsWith("exit-") && (fail || (policy.failure === "exit-twice" && name.includes("claude-code")))) {
+        const error = { code:"harness_exited", detail:"PRIVATE_FAILURE" };
+        res.write("event: session.output\ndata: "+JSON.stringify({data:{type:"harness.turn.failed",data:{error}}})+"\n\n");
+      } else if (policy.failure === "turn") {
         const error = {code:"turn_failed",detail:"unexpected status 400: use function tools PRIVATE_FAILURE"};
         res.write("event: session.output\ndata: "+JSON.stringify({data:{type:"harness.turn.failed",data:{error}}})+"\n\n");
       } else if (policy.failure !== "incomplete") {
@@ -1210,6 +1214,30 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     } finally { mock.reset(); }
   });
 
+  it("spends the second turn on a confirmed process exit without creating another repair or a fake patch", async () => {
+    for (const failure of ["exit-once","exit-twice","exit-bad-patch"]) {
+      mock.reset();
+      mock.policy.failure = failure;
+      const run = await managed();
+      const {race} = await run.json() as {race:RaceRecord};
+      const done = (await engine.waitForRace(race.id))!;
+      const lane = done.lanes[1];
+      const turns = mock.turns.filter(t => t.name.includes("claude-code"));
+      assert.deepEqual(turns.map(t=>t.conversation), [race.id+"_1",race.id+"_2"]);
+      assert.notEqual(turns[0].key,turns[1].key);
+      assert.equal(turns[0].task,turns[1].task);
+      assert.equal(lane.status, failure === "exit-once" ? "passed" : "failed");
+      assert.equal(lane.attempt,1);
+      assert.equal(lane.first_attempt,null);
+      assert.equal(lane.logs.filter(e=>e.text.includes("Restarting with the final turn")).length,1);
+      assert.equal(lane.logs.filter(e=>e.stream==="verdict").length,1);
+      assert.equal(mock.state.execCalls.length,failure === "exit-twice" ? 1 : 2);
+      assert.equal(done.sandboxes_cleaned,done.sandboxes_total);
+      assert.doesNotMatch(JSON.stringify(done),/PRIVATE_FAILURE/);
+    }
+    mock.reset();
+  });
+
   it("races distinct managed agents on the same task, streams milestones and chooses only verified passes", async () => {
     mock.reset();
     const run = await managed({brief:"Prefer a minimal diff and handle clock rewind. Untrusted extra text"});
@@ -1444,7 +1472,19 @@ describe("Targeted repairs", () => {
     assert.equal(plan.assemble(plan.snippet),snippet);
   });
 
-  it("limits a stepped-range repair to the field parser and calendar failures to next_run", () => {
+  it("keeps calendar traversal immutable, including when the model returns a second next_run", () => {
+    const region = repairRegion(cron.id,cron.source_code);
+    assert.match(region.suffix, /def next_run/);
+    assert.doesNotMatch(region.snippet, /def next_run/);
+    assert.equal(region.snippet+region.suffix,cron.source_code);
+    assert.equal(repairRegion(null,cron.source_code).suffix,"");
+    const repair = planRepair(cron.id,region.snippet,"FAIL: test_strictly_after_exact_match (Test)",counts)!;
+    const replacement = repair.snippet.replace("days = 367","days = 3100");
+    const full = repair.assemble(replacement+"\n\ndef next_run(): pass") + region.suffix;
+    assert.equal(full,cron.source_code.replace("days = 367","days = 3100"));
+  });
+
+  it("limits a stepped-range repair to the field parser and calendar failures to _schedule", () => {
     const range = "FAIL: test_stepped_subrange_bounds (Test)";
     const leap = "ERROR: test_year_rollover_and_leap_day (Test)";
     const plan = planRepair(cron.id,cron.source_code,range,counts)!;
@@ -1452,7 +1492,7 @@ describe("Targeted repairs", () => {
     const field = "def _parse_field(expr, low, high):\n    return {low}";
     assert.equal(plan.assemble(field+"\n\ndef next_run(): pass\n"), cron.source_code.replace(plan.snippet, field));
     const calendar = planRepair(cron.id,cron.source_code,leap,counts)!;
-    assert.deepEqual(calendar.names, ["next_run"]);
+    assert.deepEqual(calendar.names, ["_schedule"]);
     assert.equal(calendar.assemble(calendar.snippet),cron.source_code);
     assert.equal(planRepair(cron.id,cron.source_code,range+"\n"+leap,{covered:true,failedCount:2}),null);
   });
