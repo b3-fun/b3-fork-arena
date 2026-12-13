@@ -397,12 +397,8 @@ export function executeQuery(rows, query = {}) {
   if (Array.isArray(query.orderBy) && query.orderBy.length > 0) {
     result.sort((a, b) => {
       for (const spec of query.orderBy) {
-        // BUG: string coercion sorts 10 before 2 and loses the distinction between null and "".
-        const av = String(a[spec.column] ?? "");
-        const bv = String(b[spec.column] ?? "");
-        const descending = (spec.direction || "ASC").toUpperCase() === "DESC";
-        if (av < bv) return descending ? 1 : -1;
-        if (av > bv) return descending ? -1 : 1;
+        const cmp = compareValues(a[spec.column], b[spec.column], spec.direction);
+        if (cmp !== 0) return cmp;
       }
       return 0;
     });
@@ -411,6 +407,15 @@ export function executeQuery(rows, query = {}) {
   const offset = query.offset ?? 0;
   const end = query.limit !== undefined ? offset + query.limit : undefined;
   return result.slice(offset, end);
+}
+
+// Compare a single key. Zero lets the caller try the next key.
+function compareValues(left, right, direction = "ASC") {
+  // BUG: string coercion sorts 10 before 2 and treats null like "".
+  const a = String(left ?? "");
+  const b = String(right ?? "");
+  const ascending = a < b ? -1 : a > b ? 1 : 0;
+  return direction === "DESC" ? -ascending : ascending;
 }
 
 // parseWhere calls this for AND and OR. Larger numbers bind tighter.
@@ -531,8 +536,16 @@ const ROWS = [
   { id: 6, team: "ml", score: 20, tier: "enterprise" },
 ];
 
+// Check each query against fresh rows so mutations cannot leak into later checks.
+function checkedQuery(query) {
+  const rows = structuredClone(ROWS);
+  const result = executeQuery(rows, query);
+  assert.deepEqual(rows, ROWS, "Sorting must leave the original row order unchanged.");
+  return result;
+}
+
 test("AND binds tighter than OR, parentheses and NOT work", () => {
-  const res = executeQuery(ROWS, {
+  const res = checkedQuery({
     where: "team = 'core' OR team = 'infra' AND score > 5",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -543,14 +556,14 @@ test("AND binds tighter than OR, parentheses and NOT work", () => {
   );
 
   // A left-to-right evaluator would discard the second core row here.
-  const precedence = executeQuery(ROWS, {
+  const precedence = checkedQuery({
     where: "team = 'core' OR team = 'infra' AND score > 50",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
   assert.deepEqual(precedence.map((r) => r.id), [1, 2],
     "The score condition belongs to the infra branch. AND binds more tightly than OR.");
 
-  const grouped = executeQuery(ROWS, {
+  const grouped = checkedQuery({
     where: "(team = 'core' OR team = 'ml') AND NOT (score = 20)",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -563,7 +576,7 @@ test("AND binds tighter than OR, parentheses and NOT work", () => {
 test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
   // In SQL, score != 20 yields UNKNOWN for score=null (row 4 must NOT match).
   // NOT (score = 20) also yields UNKNOWN for score=null (row 4 must NOT match).
-  const neq = executeQuery(ROWS, {
+  const neq = checkedQuery({
     where: "score != 20",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -573,7 +586,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
     "A missing score cannot satisfy !=. Check for null before comparing.",
   );
 
-  const notEq = executeQuery(ROWS, {
+  const notEq = checkedQuery({
     where: "NOT (score = 20)",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -583,7 +596,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
     "NOT preserves UNKNOWN. Check equality first. NULL = a value must be UNKNOWN, never false.",
   );
 
-  const nulls = executeQuery(ROWS, {
+  const nulls = checkedQuery({
     where: "score IS NULL OR tier IS NULL",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -593,7 +606,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
     "Each IS NULL test returns a boolean. Either side of OR can match independently.",
   );
 
-  const inList = executeQuery(ROWS, {
+  const inList = checkedQuery({
     where: "tier IN ('pro', 'enterprise') AND score IS NOT NULL",
     orderBy: [{ column: "id", direction: "ASC" }],
   });
@@ -604,8 +617,7 @@ test("SQL three-valued NULL semantics for !=, =, NOT, IS NULL, and IN", () => {
 });
 
 test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
-  const snapshot = ROWS.map((r) => ({ ...r }));
-  const sorted = executeQuery(ROWS, {
+  const sorted = checkedQuery({
     orderBy: [
       { column: "score", direction: "ASC" },
       { column: "id", direction: "DESC" },
@@ -616,10 +628,9 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
     [3, 6, 2, 5, 1, 4],
     "Sort scores numerically from lowest to highest. Break ties by descending id and place nulls last.",
   );
-  assert.deepEqual(ROWS, snapshot, "Sorting must leave the original row order unchanged.");
 
   // Isolate sorting from pagination so a misplaced row cannot look like an offset bug.
-  const descending = executeQuery(ROWS, {
+  const descending = checkedQuery({
     orderBy: [{ column: "score", direction: "DESC" }],
   });
   assert.deepEqual(
@@ -628,7 +639,7 @@ test("numeric ORDER BY with NULLS LAST, LIMIT/OFFSET, and non-mutation", () => {
     "ASC, secondary keys and non-mutation passed. Check DESC with nulls last before pagination.",
   );
 
-  const paged = executeQuery(ROWS, {
+  const paged = checkedQuery({
     orderBy: [{ column: "score", direction: "DESC" }],
     offset: 1,
     limit: 2,

@@ -47,6 +47,7 @@ export interface LaneLogEntry {
   ts: string;
   stream: "system" | "harness" | "stdout" | "stderr" | "retry" | "verdict";
   text: string;
+  repair_targets?: string[];
 }
 
 export interface DiffStats {

@@ -15,6 +15,8 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.14.1",
+    "@lezer/javascript": "1.5.8",
+    "@lezer/python": "1.1.22",
     "hono": "^4.7.6"
   }
 }

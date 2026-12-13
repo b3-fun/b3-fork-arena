@@ -1540,9 +1540,11 @@ function openDiffDialog(laneId) {
   els.diffDialogEyebrow.textContent = `${simulated(race) ? "Simulated · " : ""}Lane 0${lane.lane_index + 1} · ${view.is_winner ? "First pass" : view.status}`;
   els.diffDialogTitle.textContent = `${lane.strategy_label} — ${race.title}`;
   const sandbox = view.sandbox_id;
+  const targets = view.logs?.find(entry => entry.repair_targets?.length)?.repair_targets;
   els.diffDialogMeta.innerHTML = `
     ${sandbox ? `<span title="${escapeHtml(sandbox)}">VM <strong class="mono">${escapeHtml(formatShortSandbox(sandbox))}</strong></span>` : ""}
-    ${race.solver === "harness" ? "<span>Managed harness</span>" : `<span>Temp <strong>T=${escapeHtml(lane.temperature)}</strong></span>`}
+    ${targets ? `<span data-repair-targets>Retry scope <strong class="mono">${escapeHtml(targets.join(", "))}</strong></span>` :
+      race.solver === "harness" ? "<span>Managed harness</span>" : `<span>Temp <strong>T=${escapeHtml(lane.temperature)}</strong></span>`}
     ${lane.first_attempt ? "" : `<span>Attempt <strong>${lane.attempt}/${lane.max_attempts}</strong></span>`}
     <span>${race.solver === "harness" ? "Turn" : "Infer"} <strong>${escapeHtml(formatMs(view.infer_ms))}</strong></span>
     <span>Tests <strong>${escapeHtml(formatMs(view.exec_ms))}</strong></span>

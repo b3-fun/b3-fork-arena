@@ -5,6 +5,7 @@ import type { B3IQClient, SandboxInfo } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
 import type { ArenaDB } from "./db.ts";
 import { createUnifiedDiff } from "./diff.ts";
+import { planRepair, type Repair } from "./repairs.ts";
 import { harnessStrategies, runHarness } from "./harness.ts";
 import { findPresetById, runtimeSpecForLanguage } from "./presets.ts";
 import {
@@ -854,9 +855,10 @@ export class ForkArenaEngine {
       ? AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetMs)])
       : ctx.signal;
 
-    const appendLog = (stream: LaneLogEntry["stream"], text: string) => {
+    const appendLog = (stream: LaneLogEntry["stream"], text: string, targets?: string[]) => {
       if (!text) return;
       const entry: LaneLogEntry = { ts: new Date().toISOString(), stream, text };
+      if (targets) entry.repair_targets = targets;
       lane.logs.push(entry);
       this.#emit(race.id, "lane.log", {
         lane_id: lane.id,
@@ -921,15 +923,16 @@ export class ForkArenaEngine {
     const contract = managed ? [
       !suffix && originalDefects && "Defects in the original snippet: " + originalDefects,
       race.preset_id === "cron-next-tick" && [
+        "Expand a stepped subrange from its own lower bound through its own upper bound. A wildcard uses the field bounds.",
         "Keep the date loop and ordered times. The next match may be years away. Validate field ranges, step sizes and bounds before searching.",
         "Weekdays use ISO numbering (Monday 1 through Sunday 7), with 0 accepted as an alias for Sunday. Expand the weekday field over 0..7 before normalizing. Python isoweekday() uses ISO numbering.",
       ].join(" "),
       suffix && [
-        "Keep executeQuery, priority and evaluate. The grader supplies parseWhere(input, priority). Do not redefine it.",
+        "Keep executeQuery, compareValues, priority and evaluate. The grader supplies parseWhere(input, priority). Do not redefine it.",
         "Keep the same node fields. Higher priority binds tighter. AND binds before OR.",
         "Predicates return true, false or null (UNKNOWN). Only true selects a row. Any comparison with null, including !=, is UNKNOWN. NOT UNKNOWN remains UNKNOWN. IS NULL is a separate test.",
         "Sort a copy. Values already have the right type. Compare numbers as numbers and strings as strings, without conversion.",
-        "NULLS LAST means [42, null, 8] becomes [8, 42, null] ASC or [42, 8, null] DESC. The position of a missing value is independent of sort direction. On ties consider the next key, then preserve original order.",
+        "compareValues compares two raw values. Compare missingness first, always present before missing. Two missing values tie. Only the comparison of two present values reverses for DESC. On ties consider the next key, then preserve original order.",
       ].join("\n"),
       race.language === "javascript"
         ? "Keep every named ESM export. Write compact plain JavaScript without eval, TypeScript or dependencies."
@@ -952,6 +955,7 @@ export class ForkArenaEngine {
       initialMessages[1].content += "\nRepair priorities (preserve the test contract): " + race.brief;
     }
     let messages = initialMessages;
+    let repair: Repair | null = null;
     let totalInferMs = 0;
     let promptTokens = 0;
     let completionTokens = 0;
@@ -989,7 +993,8 @@ export class ForkArenaEngine {
         if (completion.prompt_tokens !== null) promptTokens += completion.prompt_tokens;
         if (completion.completion_tokens !== null) completionTokens += completion.completion_tokens;
 
-        const proposal = extractCodeFromCompletion(completion.content);
+        const reply = extractCodeFromCompletion(completion.content);
+        const proposal = repair ? repair.assemble(reply) : reply;
         const candidateCode = proposal + suffix;
         if (candidateCode.length > 100_000) throw new Error("Candidate exceeds the 100 KB limit");
         const diffRes = createUnifiedDiff(race.source_code, candidateCode, runtime.sourceFilename);
@@ -1098,16 +1103,21 @@ export class ForkArenaEngine {
           lane.diff_additions = lane.diff_deletions = 0;
           lane.stdout = lane.stderr = "";
           updateStatus("retrying", failSummary);
+          if (managed) {
+            repair = planRepair(race.preset_id, proposal, execRes.stdout + "\n" + execRes.stderr, counts);
+            if (repair) appendLog("harness", "Targeted retry · " + repair.names.join(", "), repair.names);
+          }
           messages = buildRetryMessages({
             initialMessages,
-            previousCode: proposal,
+            previousCode: repair?.snippet ?? proposal,
             language: race.language,
             sourceFilename: runtime.sourceFilename,
             exitCode: execRes.exit_code,
             stdout: attemptStdout,
             stderr: attemptStderr,
             managed: managed ? {
-              title: race.title, contract, testCode: race.test_code, testFilename: runtime.testFilename,
+              title: race.title, contract: repair?.context ?? contract, targets: repair?.names,
+              testCode: race.test_code, testFilename: runtime.testFilename,
             } : undefined,
           });
           if (managed) {

@@ -15,6 +15,7 @@ import {
   parseRetryAfterMs,
   parseServerTiming,
 } from "../src/b3iq.ts";
+import { planRepair } from "../src/repairs.ts";
 import { repairGoals, runHarness } from "../src/harness.ts";
 import { loadConfig, sanitizeApiKey } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
@@ -1395,6 +1396,78 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   });
 });
 
+describe("Targeted repairs", () => {
+  const counts = { covered:true, failedCount:1 };
+  const sql = PRESET_CHALLENGES.find(p => p.id === "mini-sql-3vl")!;
+  const { snippet, suffix } = repairRegion(sql.id, sql.source_code);
+  const cron = PRESET_CHALLENGES.find(p => p.id === "cron-next-tick")!;
+  const sortFailure = "✖ numeric ORDER BY with NULLS LAST";
+  const predicateFailure = "not ok 2 - SQL three-valued NULL semantics";
+
+  it("preserves all other declarations and exports even when an agent returns a whole module", () => {
+    const plan = planRepair(sql.id, snippet, sortFailure, counts)!;
+    assert.deepEqual(plan.names, ["executeQuery"]);
+    assert.doesNotMatch(plan.snippet, /function (priority|evaluate)/);
+    const reply = [
+      "export function executeQuery(rows, query) { return rows.map(row => ({...row})); }",
+      "function evaluate() { throw Error('unrelated edit'); }",
+      "const unused = 'function executeQuery() {}';",
+    ].join("\n");
+    const file = plan.assemble(reply) + suffix;
+    assert.equal(file, sql.source_code.replace(plan.snippet, reply.split("\n")[0].slice(7)));
+    assert.equal(file.split("// --- Provided SQL parser").length,2);
+    assert.throws(() => plan.assemble("function executeQuery("), /Incomplete repair/);
+    assert.throws(() => plan.assemble(reply + "\n" + reply), /Incomplete repair/);
+    assert.throws(() => plan.assemble("function other() { function executeQuery() {} }"), /Incomplete repair/);
+  });
+
+  it("restricts a value-ordering failure to the comparator only when it is used", () => {
+    const log = sortFailure + "\nCheck DESC with nulls last before pagination.";
+    const plan = planRepair(sql.id, snippet, log, counts)!;
+    assert.deepEqual(plan.names, ["compareValues"]);
+    const cmp = "function compareValues(a, b, dir) { return 0; }";
+    assert.equal(plan.assemble(cmp + "\nfunction executeQuery() { return []; }"),snippet.replace(plan.snippet,cmp));
+    const bypass = snippet.replace("const cmp = compareValues", "const cmp = otherComparator");
+    assert.deepEqual(planRepair(sql.id, bypass, log, counts)?.names, ["executeQuery"]);
+  });
+
+  it("keeps a passing sort untouched, applies two replacements atomically and tolerates reordered replies", () => {
+    const single = planRepair(sql.id,snippet,predicateFailure,counts)!;
+    assert.deepEqual(single.names, ["evaluate"]);
+    const plan = planRepair(sql.id,snippet,"✖ AND binds tighter\n"+predicateFailure,{covered:true,failedCount:2})!;
+    const priority = "function priority(op) { return 2; }";
+    const evalNode = "function evaluate(tree, row) { return true; }";
+    const file = plan.assemble(evalNode+"\n"+priority);
+    assert.ok(file.includes(priority) && file.includes(evalNode));
+    assert.equal(file.split("function priority")[0],snippet.split("function priority")[0]);
+    assert.throws(() => plan.assemble(priority), /Incomplete repair/);
+    assert.equal(plan.assemble(plan.snippet),snippet);
+  });
+
+  it("limits a stepped-range repair to the field parser and calendar failures to next_run", () => {
+    const range = "FAIL: test_stepped_subrange_bounds (Test)";
+    const leap = "ERROR: test_year_rollover_and_leap_day (Test)";
+    const plan = planRepair(cron.id,cron.source_code,range,counts)!;
+    assert.deepEqual(plan.names, ["_parse_field"]);
+    const field = "def _parse_field(expr, low, high):\n    return {low}";
+    assert.equal(plan.assemble(field+"\n\ndef next_run(): pass\n"), cron.source_code.replace(plan.snippet, field));
+    const calendar = planRepair(cron.id,cron.source_code,leap,counts)!;
+    assert.deepEqual(calendar.names, ["next_run"]);
+    assert.equal(calendar.assemble(calendar.snippet),cron.source_code);
+    assert.equal(planRepair(cron.id,cron.source_code,range+"\n"+leap,{covered:true,failedCount:2}),null);
+  });
+
+  it("keeps a conventional retry when evidence is incomplete, ambiguous or crosses boundaries", () => {
+    assert.equal(planRepair(null,snippet,sortFailure,counts),null);
+    assert.equal(planRepair(sql.id,snippet,sortFailure,{...counts,covered:false}),null);
+    assert.equal(planRepair(sql.id,snippet,sortFailure,{...counts,failedCount:2}),null);
+    assert.equal(planRepair(sql.id,snippet,sortFailure+"\n"+predicateFailure,{...counts,failedCount:2}),null);
+    assert.equal(planRepair(sql.id,snippet,predicateFailure+"\nSorting must leave the original row order unchanged.",counts),null);
+    assert.equal(planRepair(sql.id,"const executeQuery = () => false;",sortFailure,counts),null);
+    assert.equal(planRepair(sql.id,snippet+"\nfunction executeQuery(){}",sortFailure,counts),null);
+  });
+});
+
 describe("Mini SQL repair fixture", () => {
   const preset = PRESET_CHALLENGES.find(p => p.id === "mini-sql-3vl")!;
   const marker = "// --- Provided SQL parser (unchanged) ---";
@@ -1458,6 +1531,14 @@ describe("Mini SQL repair fixture", () => {
     const orPrompt = sqlRetry(leftOnly, 1);
     assert.match(orPrompt, /Check OR with FALSE on the left and TRUE on the right/);
     assert.doesNotMatch(orPrompt, /Trace the operand/);
+  });
+
+  it("detects a candidate mutating the input only after the final paged query", () => {
+    const reference = DEMO_REFERENCE_SOLUTIONS[preset.id];
+    const mutated = reference.replace("return result.slice(offset, end);",
+      "const page = result.slice(offset, end); if (query.offset) rows.reverse(); return page;");
+    assert.notEqual(mutated, reference);
+    assert.match(sqlRetry(mutated, 2), /Sorting must leave the original row order unchanged/);
   });
 
   it("starts with three genuine assertion failures in the shared suite", () => {
