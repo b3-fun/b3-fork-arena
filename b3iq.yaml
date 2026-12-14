@@ -2,9 +2,10 @@ version: 1
 name: fork-arena
 description: Race B3IQ coding harnesses or repair strategies against shared tests on Firecracker.
 
+# CLI 0.3.4 checks grants against the node ID. The app requests the public alias below.
 infer:
   models:
-    - id: b3iq/default
+    - id: b3os/default
       kind: chat
       needs: [tools]
 
@@ -48,7 +49,7 @@ services:
     vcpu: 1
     memory_mib: 512
     uses:
-      - model/b3iq/default
+      - model/b3os/default
       - sandbox/racer
     grant:
       spend_cap_usd: 25

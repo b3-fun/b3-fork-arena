@@ -57,6 +57,8 @@ The service seeds a base microVM with the source and tests, then requests copy-o
 
 `/healthz` shows the configured model. Strategies request that name first. If an older node returns HTTP 404 with `model_not_available` for `b3iq/default`, the client tries `b3os/default` once within the same deadline. The lane log shows the model returned by the server. Managed harnesses use the existing node profile for the default so a retry never starts a second agent. Custom model names pass through unchanged.
 
+CLI 0.3.4 checks the model grant against the node’s advertised ID. Keep `b3os/default` in `infer.models` and `uses` when deploying with that version. `B3IQ_MODEL` selects the name the app requests.
+
 Check the execution mode before comparing times. Sandbox availability can cause lanes to run in waves, in separately created VMs or sequentially in a shared VM. Waiting can affect results. History can include simulated runs and multiple execution modes.
 
 Live races consume credits. The default public service shares race history, code, patches and logs in SQLite on `/data`. Restrict access and use non-sensitive inputs.

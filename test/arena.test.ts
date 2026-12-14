@@ -564,9 +564,9 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.equal(loadConfig({ B3OS_MODEL: "legacy" }).model, "legacy");
     assert.equal(loadConfig({ B3IQ_MODEL: "custom", B3OS_MODEL: "legacy" }).model, "custom");
     const manifest = fs.readFileSync(new URL("../b3iq.yaml", import.meta.url), "utf8");
-    assert.match(manifest, /- id: b3iq\/default\s/);
+    assert.match(manifest, /- id: b3os\/default\s/);
     assert.match(manifest, /B3IQ_MODEL: b3iq\/default\s/);
-    assert.match(manifest, /- model\/b3iq\/default\s/);
+    assert.match(manifest, /- model\/b3os\/default\s/);
   });
 
   it("recovers leftover queued/booting/racing races on DB startup and excludes infra/429 failures from leaderboard", () => {
