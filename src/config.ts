@@ -43,6 +43,12 @@ export function sanitizeApiKey(raw: string | null | undefined): string | null {
   return isPlaceholder ? null : trimmed;
 }
 
+export const DEFAULT_MODEL = "b3iq/default";
+// Managed agent profiles persist across deployments and use the node's wire ID.
+export function nodeModel(model: string): string {
+  return model === DEFAULT_MODEL ? "b3os/default" : model;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] = process.argv): AppConfig {
   const port = parsePositiveInt(env.PORT, 8000);
   const host = env.HOST?.trim() || "0.0.0.0";
@@ -54,7 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
 
   const b3iqApiKey = sanitizeApiKey(env.B3IQ_API_KEY) ?? sanitizeApiKey(env.B3OS_API_KEY);
 
-  const model = env.B3IQ_MODEL?.trim() || env.B3OS_MODEL?.trim() || "b3os/default";
+  const model = env.B3IQ_MODEL?.trim() || env.B3OS_MODEL?.trim() || DEFAULT_MODEL;
   const demoFlag = argv.includes("--demo") || env.DEMO_MODE === "1" || env.DEMO_MODE === "true";
 
   return {

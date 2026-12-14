@@ -53,7 +53,11 @@ Open [localhost:8000](http://127.0.0.1:8000). **Simulate** generates sample patc
 
 Deploy [b3iq.yaml](./b3iq.yaml) with B3IQ inference, sandbox and agent access. Live harnesses require `agents:read`, `agents:write`, `agents:run` and permission to grant `infer:run` on a tool-capable model. On nodes verified to accept Codex Responses requests including `client_metadata`, set `FORK_ARENA_CODEX=1` to offer the experimental third lane. Other nodes show only the pair and reject three-agent launches before allocating a VM. Each enabled harness uses a reusable managed agent and instance with a 120-second turn limit. Existing agents with mismatched settings are rejected. Test VMs are separate from these instances.
 
-The service seeds a base microVM with the source and tests, then requests copy-on-write forks to test candidate patches. `B3IQ_MODEL` defaults to `b3os/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
+The service seeds a base microVM with the source and tests, then requests copy-on-write forks to test candidate patches. `B3IQ_MODEL` defaults to `b3iq/default` and `SANDBOX_TEMPLATE` to `code-interpreter`.
+
+`/healthz` shows the configured model. Strategies request that name first. If an older node returns HTTP 404 with `model_not_available` for `b3iq/default`, the client tries `b3os/default` once within the same deadline. The lane log shows the model returned by the server. Managed harnesses use the existing node profile for the default so a retry never starts a second agent. Custom model names pass through unchanged.
+
+CLI 0.3.4 checks the model grant against the node’s advertised ID. Keep `b3os/default` in `infer.models` and `uses` when deploying with that version. `B3IQ_MODEL` selects the name the app requests.
 
 Check the execution mode before comparing times. Sandbox availability can cause lanes to run in waves, in separately created VMs or sequentially in a shared VM. Waiting can affect results. History can include simulated runs and multiple execution modes.
 

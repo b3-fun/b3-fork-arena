@@ -2,6 +2,7 @@ version: 1
 name: fork-arena
 description: Race B3IQ coding harnesses or repair strategies against shared tests on Firecracker.
 
+# CLI 0.3.4 checks grants against the node ID. The app requests the public alias below.
 infer:
   models:
     - id: b3os/default
@@ -35,7 +36,7 @@ services:
         path: /data
     env:
       DATA_DIR: /data
-      B3IQ_MODEL: b3os/default
+      B3IQ_MODEL: b3iq/default
       PORT: "8000"
     ports:
       - port: 8000

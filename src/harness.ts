@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ChatCompletionResult } from "./b3iq.ts";
-import type { AppConfig } from "./config.ts";
+import { nodeModel, type AppConfig } from "./config.ts";
 import type { SolverStrategy } from "./types.ts";
 
 export const RACERS = [
@@ -204,11 +204,12 @@ export async function runHarness(
   const {kind} = RACERS[lane];
   const start = performance.now();
   const signal = AbortSignal.any([parent, AbortSignal.timeout(130_000)]);
+  const model = nodeModel(config.model);
   const definition = {
     api: { scopes: ["infer:run"] },
     harness: {
       kind, mode: "api", permissions: "plan", instructions,
-      auth: { default: "default", profiles: { default: { type:"node", model:config.model } } },
+      auth: { default: "default", profiles: { default: { type:"node", model } } },
       mcp: { b3os: null },
       // Opt out of built-ins on supporting drivers. Older drivers can ignore this
       // setting, so plan permissions and denied egress still apply independently.
@@ -254,7 +255,7 @@ export async function runHarness(
     if (existing.name !== name || meta.app !== "fork-arena" || meta.revision !== revision ||
         existing.revision !== 1 || JSON.stringify(existing.secret_names) !== "[]" ||
         harness.kind !== kind || harness.permissions !== "plan" || object(harness.mcp).b3os !== null ||
-        object(existing.egress).mode !== "deny" || profile.type !== "node" || profile.model !== config.model ||
+        object(existing.egress).mode !== "deny" || profile.type !== "node" || profile.model !== model ||
         JSON.stringify(object(existing.api).scopes) !== '["infer:run"]') {
       throw new Error("Agent identity or permissions differ. No turn submitted.");
     }
@@ -314,5 +315,5 @@ export async function runHarness(
     }
   }
   if (!content.trim() || content.length > 48_000) throw new Error("No usable harness candidate within the size limit");
-  return {content, duration_ms: Math.round(performance.now()-start), model:config.model, prompt_tokens:null, completion_tokens:null};
+  return {content, duration_ms: Math.round(performance.now()-start), model, prompt_tokens:null, completion_tokens:null};
 }
