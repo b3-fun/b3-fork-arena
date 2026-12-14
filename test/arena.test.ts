@@ -38,7 +38,8 @@ interface MockB3IQState {
   writtenFiles: Array<{ id: string; path: string; content: string }>;
   forkRequests: Array<{ baseId: string; count: number }>;
   execCalls: Array<{ id: string; cmd: string[] }>;
-  inferCalls: Array<{ messagesCount: number; system: string }>;
+  inferResponses: MockCreateResponse[];
+  inferCalls: Array<{ model: string; messagesCount: number; system: string }>;
   deletedSandboxes: string[];
   forkStatusOverride: number | null;
   forkConcurrencyCap: number | null;
@@ -60,6 +61,7 @@ function createMockB3IQServer() {
     forkRequests: [],
     execCalls: [],
     inferCalls: [],
+    inferResponses: [],
     deletedSandboxes: [],
     forkStatusOverride: null,
     forkConcurrencyCap: null,
@@ -84,6 +86,7 @@ function createMockB3IQServer() {
     state.forkRequests.length = 0;
     state.execCalls.length = 0;
     state.inferCalls.length = 0;
+    state.inferResponses.length = 0;
     state.deletedSandboxes.length = 0;
     state.forkStatusOverride = null;
     state.forkConcurrencyCap = null;
@@ -361,7 +364,13 @@ function createMockB3IQServer() {
       };
       const sys = body.messages[0]?.content ?? "";
       const isRetry = body.messages.length > 2;
-      state.inferCalls.push({ messagesCount: body.messages.length, system: sys });
+      state.inferCalls.push({ model: body.model, messagesCount: body.messages.length, system: sys });
+      const reply = state.inferResponses.shift();
+      if (reply) {
+        res.writeHead(reply.status, { "content-type": "application/json" });
+        res.end(JSON.stringify(reply.body));
+        return;
+      }
 
       if (state.inferFailAll) {
         res.writeHead(500, { "content-type": "application/json" });
@@ -551,7 +560,13 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
       B3OS_API_KEY: "b3os_real_token_123",
     });
     assert.equal(cfgFallback.b3iqApiKey, "b3os_real_token_123");
-    assert.equal(cfgFallback.model, "b3os/default");
+    assert.equal(cfgFallback.model, "b3iq/default");
+    assert.equal(loadConfig({ B3OS_MODEL: "legacy" }).model, "legacy");
+    assert.equal(loadConfig({ B3IQ_MODEL: "custom", B3OS_MODEL: "legacy" }).model, "custom");
+    const manifest = fs.readFileSync(new URL("../b3iq.yaml", import.meta.url), "utf8");
+    assert.match(manifest, /- id: b3iq\/default\s/);
+    assert.match(manifest, /B3IQ_MODEL: b3iq\/default\s/);
+    assert.match(manifest, /- model\/b3iq\/default\s/);
   });
 
   it("recovers leftover queued/booting/racing races on DB startup and excludes infra/429 failures from leaderboard", () => {
@@ -752,7 +767,6 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       B3IQ_API_URL: mockUrl,
       FORK_ARENA_CODEX: "1",
       B3IQ_API_KEY: "your-b3iq-api-key-here",
-      B3IQ_MODEL: "b3os/default",
       DATA_DIR: tmpDataDir,
       DEMO_MODE: "0",
     });
@@ -773,6 +787,48 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   });
 
+  it("uses the preferred alias directly and only retries a missing default once", async () => {
+    const api = new HttpB3IQClient(loadConfig({ B3IQ_API_URL: mockUrl }), { maxRetries: 0 });
+    const request = (model = "b3iq/default") => api.chatCompletion({
+      model, messages: [{ role: "user", content: "OK" }], temperature: 0,
+    });
+    const models = () => mock.state.inferCalls.map(call => call.model);
+    mock.reset();
+    assert.equal((await request()).model, "b3iq/default");
+    assert.deepEqual(models(), ["b3iq/default"]);
+
+    const missing = { status: 404, body: { code: "model_not_available" } };
+    for (const body of [missing.body, { error: missing.body }]) {
+      mock.reset();
+      mock.state.inferResponses.push({ status: 404, body });
+      assert.equal((await request()).model, "b3os/default");
+      assert.deepEqual(models(), ["b3iq/default", "b3os/default"]);
+    }
+
+    mock.reset();
+    mock.state.inferResponses.push({ status: 404, body: { error: { type: "model_not_available" } } });
+    await assert.rejects(request(), { status: 404 });
+    assert.deepEqual(models(), ["b3iq/default"]);
+
+    mock.reset();
+    mock.state.inferResponses.push(missing, missing);
+    await assert.rejects(request(), { code: "model_not_available" });
+    assert.deepEqual(models(), ["b3iq/default", "b3os/default"]);
+    for (const [model, status, code] of [
+      ["custom", 404, "model_not_available"],
+      ["b3iq/default", 404, "route_missing"],
+      ["b3iq/default", 403, "model_not_available"],
+      ["b3iq/default", 429, "rate_limited"],
+      ["b3iq/default", 502, "upstream_error"],
+    ] as const) {
+      mock.reset();
+      mock.state.inferResponses.push({ status, body: { code } });
+      await assert.rejects(request(model), { status, code });
+      assert.deepEqual(models(), [model]);
+    }
+    mock.reset();
+  });
+
   it("serves /healthz, presets, strategies, and relative-path static UI assets with private no-cache", async () => {
     const healthRes = await app.request("/healthz");
     assert.equal(healthRes.status, 200);
@@ -780,6 +836,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     const health = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(health.ok, true);
     assert.equal(health.app, "b3-fork-arena");
+    assert.equal(health.model, "b3iq/default");
     assert.equal(health.db, "ok");
     assert.equal(health.demo_mode, false);
 
@@ -1309,6 +1366,9 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       assert.deepEqual(agent.egress,{mode:"deny"});
       const harness = agent.harness as Record<string,unknown>;
       assert.equal(harness.permissions,"plan");
+      assert.deepEqual(harness.auth, {
+        default: "default", profiles: { default: { type:"node", model:"b3os/default" } },
+      });
       assert.deepEqual(harness.mcp,{b3os:null});
       if (harness.kind === "claude-code") assert.deepEqual(harness.settings,{"claude-code":{tools:[],effortLevel:"low"}});
       if (harness.kind === "opencode") assert.equal(harness.skills,undefined);

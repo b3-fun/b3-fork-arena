@@ -1035,7 +1035,7 @@ export class ForkArenaEngine {
 
         appendLog(
           "system",
-          `Model responded in ${completion.duration_ms} ms (+${diffRes.stats.additions} / -${diffRes.stats.deletions} lines). Writing ${runtime.sourceFilename}...`,
+          `${managed ? "Harness profile" : "Model"} ${completion.model} responded in ${completion.duration_ms} ms (+${diffRes.stats.additions} / -${diffRes.stats.deletions} lines). Writing ${runtime.sourceFilename}...`,
         );
 
         updateStatus("testing");

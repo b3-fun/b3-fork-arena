@@ -1,4 +1,4 @@
-import { sanitizeApiKey } from "./config.ts";
+import { DEFAULT_MODEL, nodeModel, sanitizeApiKey } from "./config.ts";
 import type { AppConfig } from "./config.ts";
 import type { ChatMessage } from "./strategies.ts";
 import type { ServerTimingPhase } from "./types.ts";
@@ -282,7 +282,7 @@ export class HttpB3IQClient implements B3IQClient {
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
-  async #parseError(res: Response): Promise<B3IQError> {
+  async #parseError(res: Response, requireCode = false): Promise<B3IQError> {
     const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
     const text = await res.text().catch(() => "");
     let code = `http_${res.status}`;
@@ -295,7 +295,8 @@ export class HttpB3IQClient implements B3IQClient {
           ? (parsed.error as Record<string, unknown>)
           : parsed;
       if (typeof errObj.code === "string" && errObj.code) code = errObj.code;
-      else if (typeof errObj.type === "string" && errObj.type) code = errObj.type;
+      else if (typeof parsed.code === "string" && parsed.code) code = parsed.code;
+      else if (!requireCode && typeof errObj.type === "string" && errObj.type) code = errObj.type;
       if (typeof errObj.detail === "string" && errObj.detail) detail = errObj.detail;
       else if (typeof errObj.message === "string" && errObj.message) detail = errObj.message;
 
@@ -627,23 +628,30 @@ export class HttpB3IQClient implements B3IQClient {
 
   async chatCompletion(params: ChatCompletionParams): Promise<ChatCompletionResult> {
     const started = performance.now();
-    const body = JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature,
-      max_tokens: params.max_tokens ?? 2048,
+    const signal = this.#combineSignals(this.inferTimeoutMs, params.signal);
+    let requested = params.model;
+    const send = () => fetch(`${this.baseUrl}/v1/infer/chat/completions`, {
+      method: "POST",
+      headers: this.#headers({ "content-type": "application/json" }, true),
+      body: JSON.stringify({
+        model: requested,
+        messages: params.messages,
+        temperature: params.temperature,
+        max_tokens: params.max_tokens ?? 2048,
+      }),
+      signal,
     });
 
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/infer/chat/completions`, {
-          method: "POST",
-          headers: this.#headers({ "content-type": "application/json" }, true),
-          body,
-          signal: this.#combineSignals(this.inferTimeoutMs, params.signal),
-        }),
-      { signal: params.signal },
-    );
+    let res = await this.#fetchWithRetry(send, { signal, allow404: requested === DEFAULT_MODEL });
+    if (res.status === 404) {
+      // Retry only a rejected default alias. Never replay an accepted generation.
+      const error = await this.#parseError(res, true);
+      if (error.code !== "model_not_available") throw error;
+      signal.throwIfAborted();
+      requested = nodeModel(requested);
+      res = await send();
+      if (!res.ok) throw await this.#parseError(res);
+    }
 
     const data = (await res.json()) as {
       model?: string;
@@ -671,7 +679,7 @@ export class HttpB3IQClient implements B3IQClient {
       duration_ms,
       prompt_tokens: typeof data.usage?.prompt_tokens === "number" ? data.usage.prompt_tokens : null,
       completion_tokens: typeof data.usage?.completion_tokens === "number" ? data.usage.completion_tokens : null,
-      model: data.model || params.model,
+      model: res.headers.get("x-b3os-model") || data.model || requested,
     };
   }
 }
