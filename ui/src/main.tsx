@@ -1,3 +1,4 @@
+import "./guide"
 import { createUnifiedDiff } from "../../src/diff"
 import { attachMap } from "./run-map"
 // Mount the same shadcn controls in static and server-rendered templates.
