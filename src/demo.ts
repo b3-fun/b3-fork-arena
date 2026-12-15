@@ -21,7 +21,7 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Deterministic offline simulator used ONLY when DEMO_MODE=1 or --demo is explicitly enabled.
- * Never used in production when B3IQ_API_URL is active.
+ * Never used in live mode.
  */
 export class DemoB3IQClient implements B3IQClient {
   readonly #sandboxes = new Map<string, VirtualSandbox>();

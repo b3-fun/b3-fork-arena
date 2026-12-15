@@ -62,7 +62,6 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         version: APP_VERSION,
         db: dbOk ? "ok" : "error",
         model: config.model,
-        api_url: config.b3iqApiUrl,
         demo_mode: config.demoMode,
         active_vms: engine.activeSandboxCount,
         running_races: engine.runningRaceCount,

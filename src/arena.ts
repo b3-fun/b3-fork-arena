@@ -963,7 +963,7 @@ export class ForkArenaEngine {
     // tested patches so a recovery uses the same budget as a normal repair.
     let turns = 0;
     const managedTurn = () => runHarness(
-      this.#config, lane.lane_index, `${race.id}_${++turns}`,
+      this.#b3iq, this.#config, lane.lane_index, `${race.id}_${++turns}`,
       messages.map(m => m.content).join("\n\n"), note => {
         appendLog("harness", note);
         this.#db.updateLane(lane.id, {logs:lane.logs});

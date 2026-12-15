@@ -10,19 +10,29 @@ import { ForkArenaEngine } from "../src/arena.ts";
 import {
   B3IQError,
   HttpB3IQClient,
-  computeRetryDelayMs,
   parseConcurrencySlots,
-  parseRetryAfterMs,
   parseServerTiming,
 } from "../src/b3iq.ts";
 import { planRepair } from "../src/repairs.ts";
 import { repairGoals, runHarness } from "../src/harness.ts";
-import { loadConfig, sanitizeApiKey } from "../src/config.ts";
+import { loadConfig } from "../src/config.ts";
 import { ArenaDB } from "../src/db.ts";
 import { createUnifiedDiff } from "../src/diff.ts";
 import { DEMO_REFERENCE_SOLUTIONS, PRESET_CHALLENGES } from "../src/presets.ts";
 import { buildRetryMessages, extractCodeFromCompletion, readSuiteResult, repairRegion } from "../src/strategies.ts";
 import type { RaceRecord } from "../src/types.ts";
+import type { ClientOptions } from "@b3iq/sdk";
+
+/** SDK options that send every call to a mock node and read no key from this machine. */
+function mockNode(url: string, options: ClientOptions = {}): ClientOptions {
+  return { nodeUrl: url, apiKey: null, ...options };
+}
+
+/** An RFC 9457 problem, the error body of the B3IQ API, around the members a test names. */
+function problem(status: number, body: Record<string, unknown>): Record<string, unknown> {
+  const code = String(body.code ?? "internal");
+  return { type: `https://docs.b3iq.org/errors#${code}`, title: code, status, detail: code, ...body, code };
+}
 
 interface MockCreateResponse {
   status: number;
@@ -74,10 +84,13 @@ function createMockB3IQServer() {
 
   const agents = new Map<string, Record<string, unknown>>();
   const turns: {name:string;task:string;conversation:string;instance:string;key:unknown}[] = [];
+  // The events of a session whose stream was cut, kept until they are read from the session.
+  const cutSessions = new Map<string, string[]>();
   const policy = { failure: "" };
   const reset = () => {
     agents.clear();
     turns.length = 0;
+    cutSessions.clear();
     policy.failure = "";
     state.createdSandboxes.length = 0;
     state.createAttemptCount = 0;
@@ -115,42 +128,59 @@ function createMockB3IQServer() {
       authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
     });
 
+    const sendProblem = (status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) => {
+      res.writeHead(status, { "content-type": "application/problem+json", ...headers });
+      res.end(JSON.stringify(problem(status, body)));
+    };
+
     if (pathname.startsWith("/v1/agents")) {
       const name = pathname.split("/")[3];
-      if (policy.failure === "grant") {
-        res.writeHead(403).end(JSON.stringify({code:"forbidden",detail:"PRIVATE_FAILURE"})); return;
+      const json = {"content-type":"application/json"};
+      if (policy.failure === "grant") { sendProblem(403, {code:"forbidden",detail:"PRIVATE_FAILURE"}); return; }
+      if (pathname.endsWith("/steer")) { res.writeHead(202,json).end("{}"); return; }
+      if (pathname.endsWith("/cancel")) { res.writeHead(200,json).end("{}"); return; }
+      if (pathname.endsWith("/events")) {
+        // The rest of a cut stream, from the event after Last-Event-ID. A session with nothing left is unknown.
+        const id = pathname.split("/")[4];
+        const rest = cutSessions.get(id)?.slice(Number(req.headers["last-event-id"] ?? 0)) ?? [];
+        cutSessions.delete(id);
+        if (rest.length) res.writeHead(200,{"content-type":"text/event-stream"}).end(rest.join(""));
+        else sendProblem(404, {code:"agent_session_not_found",detail:"PRIVATE_FAILURE"});
+        return;
       }
-      if (method === "GET" && name !== "sessions") {
+      if (method === "GET") {
         const agent = agents.get(name);
-        res.writeHead(agent ? 200 : 404, {"content-type":"application/json"});
-        res.end(JSON.stringify(agent || {error:{code:"agent_not_found"}})); return;
+        if (agent) res.writeHead(200,json).end(JSON.stringify(agent));
+        else sendProblem(404, {code:"agent_not_found",detail:"PRIVATE_FAILURE"});
+        return;
       }
       if (method === "POST" && pathname === "/v1/agents") {
         const agent = {...JSON.parse(await readBody(req)), revision:1, secret_names:[]};
         agents.set(agent.name,agent);
-        res.writeHead(201, {"content-type":"application/json"}).end(JSON.stringify(agent));
+        res.writeHead(201,json).end(JSON.stringify(agent));
         return;
       }
-      if (pathname.endsWith("/steer")) { res.writeHead(202).end("{}"); return; }
-      if (pathname.endsWith("/cancel")) { res.writeHead(200).end("{}"); return; }
-      if (pathname.endsWith("/messages")) {
-        const body = JSON.parse(await readBody(req));
-        turns.push({name,instance:pathname.split('/').at(-2)!,task:body.text,conversation:body.conversation,key:req.headers["idempotency-key"]});
-        if (name.includes("claude-code") && body.conversation.endsWith("_1") && policy.failure !== "missing") {
-          res.writeHead(202,{"content-type":"application/json"}).end(JSON.stringify({status:"queued",id:"ses_claude"}));return;
-        }
-      }
-      const fail = name === "sessions";
+      const body = JSON.parse(await readBody(req));
+      turns.push({name,instance:pathname.split('/').at(-2)!,task:body.text,conversation:body.conversation,key:req.headers["idempotency-key"]});
+      // Claude Code's first answer in a race fails its tests, so the lane spends a repair turn.
+      const fail = name.includes("claude-code") && body.conversation.endsWith("_1") && policy.failure !== "missing";
+      const session = fail ? "ses_claude" : "ses_current";
       const badRecovery = name.includes("claude-code") && policy.failure === "exit-bad-patch";
       const source = (fail || badRecovery) ? "# INTENTIONAL_FAIL_ATTEMPT_1\ndef skipped(): pass" :
         (policy.failure === "missing" ? "# EMPTY_REPORT\n" : "") + DEMO_REFERENCE_SOLUTIONS["token-bucket-race"];
-      res.writeHead(200,{"content-type":"text/event-stream"});
-      res.write("event: session.output\r\ndata: "+JSON.stringify({job_id:"ses_current",data:JSON.stringify({type:"harness.turn.started"})})+"\r\n\r\n");
-      await new Promise(r => setTimeout(r,fail ? 50 : 15));
+      const frames: string[] = [];
+      const send = (type: string, extra: Record<string, unknown> = {}) => {
+        const seq = frames.length + 1;
+        const event = {type, ts:new Date().toISOString(), job_id:session, seq, ...extra};
+        frames.push(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(event)}\n\n`);
+      };
+      // A harness event travels as JSON text inside `session.output`.
+      const output = (event: Record<string, unknown>) => send("session.output", {data:JSON.stringify(event)});
+      output({type:"harness.turn.started"});
       if (policy.failure === "tool-loop" || policy.failure === "glob-loop") {
         for (let i = 0; i < 4; i++) {
-          const data = {type:"harness.tool.completed",job_id:"ses_other",data:policy.failure === "tool-loop" ? {tool:"Write",ok:false} : {tool:"glob",ok:true}};
-          res.write("event: session.output\ndata: "+JSON.stringify({data})+"\n\n");
+          // A session id inside agent output names no session.
+          output({type:"harness.tool.completed",job_id:"ses_other",data:policy.failure === "tool-loop" ? {tool:"Write",ok:false} : {tool:"glob",ok:true}});
         }
       }
       if (name.includes("opencode")) {
@@ -159,18 +189,22 @@ function createMockB3IQServer() {
           ["harness.tool.completed", {tool:"Read", ok:false}],
           ["harness.tool.requested", {tool:"PRIVATE_FAILURE"}],
           ["harness.model.completed", {message:"PRIVATE_FAILURE"}],
-        ]) res.write("event: session.output\ndata: "+JSON.stringify({data:{type,data}})+"\n\n");
+        ] as const) output({type,data});
       }
       if (policy.failure.startsWith("exit-") && (fail || (policy.failure === "exit-twice" && name.includes("claude-code")))) {
-        const error = { code:"harness_exited", detail:"PRIVATE_FAILURE" };
-        res.write("event: session.output\ndata: "+JSON.stringify({data:{type:"harness.turn.failed",data:{error}}})+"\n\n");
+        output({type:"harness.turn.failed",data:{error:{code:"harness_exited",detail:"PRIVATE_FAILURE"}}});
       } else if (policy.failure === "turn") {
-        const error = {code:"turn_failed",detail:"unexpected status 400: use function tools PRIVATE_FAILURE"};
-        res.write("event: session.output\ndata: "+JSON.stringify({data:{type:"harness.turn.failed",data:{error}}})+"\n\n");
+        output({type:"harness.turn.failed",data:{error:{code:"turn_failed",detail:"unexpected status 400: use function tools PRIVATE_FAILURE"}}});
       } else if (policy.failure !== "incomplete") {
-        res.write("event: job.succeeded\ndata: "+JSON.stringify({[fail ? "session" : "job"]:{result:{text:"```python\n"+source+"\n```"}}})+"\n\n");
+        send("job.succeeded", {job:{id:session,status:"succeeded",result:{text:"```python\n"+source+"\n```"}}});
       }
-      res.end();return;
+      res.writeHead(200,{"content-type":"text/event-stream"});
+      res.write(frames[0]);
+      await new Promise(r => setTimeout(r,fail ? 50 : 15));
+      // The stream of Claude Code's first turn is cut after its first event: the client reads the rest from the session.
+      if (fail) cutSessions.set(session, frames);
+      res.end(fail ? "" : frames.slice(1).join(""));
+      return;
     }
 
     // POST /v1/sandboxes
@@ -186,12 +220,11 @@ function createMockB3IQServer() {
       }
 
       if (scripted && scripted.status >= 400) {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (scripted.retryAfter !== undefined) {
-          headers["retry-after"] = scripted.retryAfter;
-        }
-        res.writeHead(scripted.status, headers);
-        res.end(JSON.stringify(scripted.body ?? { code: `http_${scripted.status}`, detail: "Scripted error" }));
+        sendProblem(
+          scripted.status,
+          scripted.body ?? { detail: "Scripted error" },
+          scripted.retryAfter !== undefined ? { "retry-after": scripted.retryAfter } : {},
+        );
         return;
       }
 
@@ -236,36 +269,36 @@ function createMockB3IQServer() {
       state.forkRequests.push({ baseId, count });
 
       if (state.forkStructuredLimit !== null) {
-        res.writeHead(429, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
+        sendProblem(
+          429,
+          {
             code: "concurrency_limited",
             detail: "Organization sandbox concurrency limit reached",
             limit: state.forkStructuredLimit,
-          }),
+          },
+          { "retry-after": "0" },
         );
         return;
       }
 
       if (state.forkConcurrencyCap !== null && count > state.forkConcurrencyCap) {
-        res.writeHead(429, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            code: "sandbox_concurrency_limit",
-            detail: `Org already has 1 sandboxes active; limit of ${1 + state.forkConcurrencyCap} reached`,
-          }),
+        // A refusal without the `limit` member: the arena reads the numbers from the detail.
+        sendProblem(
+          429,
+          {
+            code: "concurrency_limited",
+            detail: `This organization already has 1 sandboxes running or paused; ${count} forks would pass the limit of ${1 + state.forkConcurrencyCap}`,
+          },
+          { "retry-after": "0" },
         );
         return;
       }
 
       if (state.forkStatusOverride !== null) {
-        res.writeHead(state.forkStatusOverride, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            code: state.forkStatusOverride === 501 ? "not_implemented" : "fork_unavailable",
-            detail: "Fork disabled in mock",
-          }),
-        );
+        sendProblem(state.forkStatusOverride, {
+          code: state.forkStatusOverride === 501 ? "not_implemented" : "fork_unavailable",
+          detail: "Fork disabled in mock",
+        });
         return;
       }
 
@@ -347,7 +380,7 @@ function createMockB3IQServer() {
       if (policy.failure === "slow-cleanup" && state.deletedSandboxes.length === 1) {
         // The other lane can finish its repair while the faster lane's VM is still deleting.
         await new Promise(resolve => setTimeout(resolve, 200));
-        res.writeHead(400, {"content-type":"application/json"}).end(JSON.stringify({code:"teardown_failed"}));
+        sendProblem(400, {code:"teardown_failed"});
         return;
       }
       filesBySandbox.delete(id);
@@ -367,8 +400,13 @@ function createMockB3IQServer() {
       state.inferCalls.push({ model: body.model, messagesCount: body.messages.length, system: sys });
       const reply = state.inferResponses.shift();
       if (reply) {
-        res.writeHead(reply.status, { "content-type": "application/json" });
-        res.end(JSON.stringify(reply.body));
+        // Scripted as the API answers: an OpenAI error object as it is, anything else as a problem.
+        if (reply.body?.error) {
+          res.writeHead(reply.status, { "content-type": "application/json" });
+          res.end(JSON.stringify(reply.body));
+        } else {
+          sendProblem(reply.status, reply.body ?? {});
+        }
         return;
       }
 
@@ -402,8 +440,7 @@ function createMockB3IQServer() {
       return;
     }
 
-    res.writeHead(404, { "content-type": "application/json" });
-    res.end(JSON.stringify({ code: "not_found", detail: `${method} ${pathname}` }));
+    sendProblem(404, { code: "route_not_found", detail: `${method} ${pathname}` });
   });
 
   return { server, state, reset, agents, turns, policy };
@@ -517,7 +554,7 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     assert.equal(extractCodeFromCompletion("export const x = 1;"), "export const x = 1;\n");
   });
 
-  it("parses structured 429 limit objects, regex fallback, Retry-After caps, and filters placeholder API keys", () => {
+  it("parses structured 429 limit objects and the regex fallback, and reads the model from the environment", () => {
     const structuredZero = new B3IQError(429, "concurrency_limited", "Org sandbox limit reached", {
       limit: { id: "org_sandboxes", limit: 3, unit: "sandboxes", current: 3 },
     });
@@ -538,35 +575,75 @@ describe("Unit checks: diff, server-timing, extractor, and real preset verificat
     const nonConcurrency = new B3IQError(400, "bad_request", "Invalid parameter");
     assert.equal(parseConcurrencySlots(nonConcurrency), null);
 
-    // Retry-After parsing and 5s cap
-    assert.equal(parseRetryAfterMs("2"), 2000);
-    assert.equal(computeRetryDelayMs(0, parseRetryAfterMs("30"), 400, 5_000), 5_000);
-    assert.equal(computeRetryDelayMs(1, null, 400, 5_000), 800);
-
-    // Placeholder API key filtering and B3OS_API_KEY fallback
-    for (const bad of [
-      "",
-      "in-sandbox",
-      "your-b3iq-api-key-here",
-      "replace-me",
-      "replace-with-local-dev-key-only",
-      "changeme",
-      "<api-key>",
-    ]) {
-      assert.equal(sanitizeApiKey(bad), null, `Expected placeholder "${bad}" to be filtered`);
-    }
-    const cfgFallback = loadConfig({
-      B3IQ_API_KEY: "your-b3iq-api-key-here",
-      B3OS_API_KEY: "b3os_real_token_123",
-    });
-    assert.equal(cfgFallback.b3iqApiKey, "b3os_real_token_123");
-    assert.equal(cfgFallback.model, "b3iq/default");
+    assert.equal(loadConfig({}).model, "b3iq/default");
     assert.equal(loadConfig({ B3OS_MODEL: "legacy" }).model, "legacy");
     assert.equal(loadConfig({ B3IQ_MODEL: "custom", B3OS_MODEL: "legacy" }).model, "custom");
     const manifest = fs.readFileSync(new URL("../b3iq.yaml", import.meta.url), "utf8");
     assert.match(manifest, /- id: b3os\/default\s/);
     assert.match(manifest, /B3IQ_MODEL: b3iq\/default\s/);
     assert.match(manifest, /- model\/b3os\/default\s/);
+  });
+
+  const sandbox = { template: "code-interpreter", vcpu: 1, memory_mib: 1024, timeout_s: 60, egress: { mode: "deny" } } as const;
+  const refused = (status: number, code: string, retryAfter: string) =>
+    Response.json(problem(status, { code }), {
+      status,
+      headers: { "content-type": "application/problem+json", "retry-after": retryAfter },
+    });
+
+  it("retries after a short Retry-After and never waits out one past 5 s", async () => {
+    const replies: Response[] = [];
+    let sent = 0;
+    const client = new HttpB3IQClient({ inferTimeoutMs: 5000 }, {
+      nodeUrl: "https://node.test",
+      apiKey: null,
+      fetch: async () => {
+        sent += 1;
+        return replies.shift() ?? assert.fail("unexpected retry");
+      },
+    });
+    const write = () => client.writeFile("sbx_1", "/workspace/arena/solution.py", "x = 1\n");
+    replies.push(refused(429, "rate_limited", "0"), refused(503, "node_unavailable", "0"), Response.json({ type: "file" }));
+    await write();
+    assert.equal(sent, 3);
+
+    replies.push(refused(429, "rate_limited", "30"));
+    await assert.rejects(write(), (err: unknown) => err instanceof B3IQError && err.status === 429 && err.code === "rate_limited");
+    assert.equal(sent, 4);
+  });
+
+  it("falls back to B3OS_API_KEY for the key sent to the API", async () => {
+    const keys = { B3IQ_API_KEY: process.env.B3IQ_API_KEY, B3OS_API_KEY: process.env.B3OS_API_KEY };
+    delete process.env.B3IQ_API_KEY;
+    process.env.B3OS_API_KEY = "b3os_real_token_123";
+    const seen: Array<string | null> = [];
+    try {
+      const client = new HttpB3IQClient({ inferTimeoutMs: 5000 }, {
+        baseUrl: "https://api.b3iq.test",
+        nodeUrl: null,
+        socketPath: false,
+        fetch: async (_url, init) => {
+          seen.push(new Headers(init?.headers).get("authorization"));
+          return Response.json({ id: "sbx_1", status: "running" }, { status: 201 });
+        },
+      });
+      await client.createSandbox(sandbox);
+    } finally {
+      for (const [name, value] of Object.entries(keys)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    assert.deepEqual(seen, ["Bearer b3os_real_token_123"]);
+  });
+
+  it("reaches B3IQ only through @b3iq/sdk", () => {
+    const src = new URL("../src/", import.meta.url);
+    for (const file of fs.readdirSync(src)) {
+      const code = fs.readFileSync(new URL(file, src), "utf8");
+      assert.doesNotMatch(code, /\/v1\/[a-z]/, `${file} names an API path: call it through @b3iq/sdk`);
+      assert.doesNotMatch(code, /\bfetch\(/, `${file} calls fetch: call B3IQ through @b3iq/sdk`);
+    }
   });
 
   it("recovers leftover queued/booting/racing races on DB startup and excludes infra/429 failures from leaderboard", () => {
@@ -752,6 +829,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   let tmpDataDir = "";
   let db: ArenaDB;
   let engine: ForkArenaEngine;
+  let client: HttpB3IQClient;
   let app: ReturnType<typeof createApp>;
 
   before(async () => {
@@ -764,18 +842,12 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
 
     tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "b3-fork-arena-test-"));
     const config = loadConfig({
-      B3IQ_API_URL: mockUrl,
       FORK_ARENA_CODEX: "1",
-      B3IQ_API_KEY: "your-b3iq-api-key-here",
       DATA_DIR: tmpDataDir,
       DEMO_MODE: "0",
     });
     db = new ArenaDB(config.dbPath);
-    const client = new HttpB3IQClient(config, {
-      maxRetries: 3,
-      retryBaseDelayMs: 5,
-      maxRetryDelayMs: 25,
-    });
+    client = new HttpB3IQClient(config, mockNode(mockUrl));
     engine = new ForkArenaEngine(config, db, client);
     app = createApp({ config, db, engine });
   });
@@ -788,7 +860,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   });
 
   it("uses the preferred alias directly and only retries a missing default once", async () => {
-    const api = new HttpB3IQClient(loadConfig({ B3IQ_API_URL: mockUrl }), { maxRetries: 0 });
+    const api = new HttpB3IQClient(loadConfig({}), mockNode(mockUrl, { maxRetries: 0 }));
     const request = (model = "b3iq/default") => api.chatCompletion({
       model, messages: [{ role: "user", content: "OK" }], temperature: 0,
     });
@@ -797,8 +869,9 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal((await request()).model, "b3iq/default");
     assert.deepEqual(models(), ["b3iq/default"]);
 
-    const missing = { status: 404, body: { code: "model_not_available" } };
-    for (const body of [missing.body, { error: missing.body }]) {
+    // The API's two error shapes: an RFC 9457 problem, and the OpenAI error object on the OpenAI-compatible routes.
+    const missing = { status: 404, body: { code: "model_not_available", detail: "Unknown model" } };
+    for (const body of [missing.body, { error: { code: "model_not_available", message: "Unknown model" } }]) {
       mock.reset();
       mock.state.inferResponses.push({ status: 404, body });
       assert.equal((await request()).model, "b3os/default");
@@ -936,7 +1009,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     assert.equal(race.lanes.length, 5);
     assert.equal(race.winner_strategy, "Algorithmic Rewrite");
 
-    // Verify base VM created with forkable: true and egress: deny, and placeholder API key was NOT sent
+    // Verify base VM created with forkable: true and egress: deny, and that no key is sent to the node
     assert.equal(mock.state.createdSandboxes.length, 1);
     assert.equal(mock.state.createdSandboxes[0].body.template, "code-interpreter");
     assert.equal(mock.state.createdSandboxes[0].body.forkable, true);
@@ -1094,10 +1167,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     mock.state.failOnceStrategyMatch = null;
 
     // 1. Verify HttpB3IQClient never retries 400 / 401 / 403 / 404
-    const directClient = new HttpB3IQClient(
-      { b3iqApiUrl: mockUrl, b3iqApiKey: "replace-me", inferTimeoutMs: 5000 },
-      { maxRetries: 3, retryBaseDelayMs: 5, maxRetryDelayMs: 25 },
-    );
+    const directClient = new HttpB3IQClient({ inferTimeoutMs: 5000 }, mockNode(mockUrl));
     for (const status of [400, 401, 403, 404]) {
       mock.reset();
       mock.state.createSandboxScript.push({
@@ -1133,6 +1203,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
       },
       {
         status: 503,
+        retryAfter: "0",
         body: { code: "node_unavailable", detail: "Transient node restart" },
       },
     );
@@ -1384,7 +1455,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
 
   it("rejects a stale Codex selection before starting any paid work", async () => {
     mock.reset();
-    const duo = createApp({config:loadConfig({B3IQ_API_URL:mockUrl}), db, engine});
+    const duo = createApp({config:loadConfig({}), db, engine});
     const roster = await (await duo.request("/api/strategies")).json() as {harnesses: {label:string}[]};
     assert.deepEqual(roster.harnesses.map(h => h.label), ["OpenCode", "Claude Code"]);
     const reply = await duo.request("/api/races", { method:"POST", headers:{"content-type":"application/json"},
@@ -1422,7 +1493,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   it("counts model calls and failed tools without including arguments or unknown names", async () => {
     mock.reset();
     const notes: string[] = [];
-    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "log", "test", note => notes.push(note), new AbortController().signal);
+    await runHarness(client, loadConfig({}), 0, "log", "test", note => notes.push(note), new AbortController().signal);
     assert.ok(notes.includes("Read requested"));
     assert.ok(notes.includes("Read failed"));
     assert.ok(notes.includes("Tool requested"));
@@ -1434,9 +1505,11 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
     mock.reset();
     mock.policy.failure = "tool-loop";
     const notes: string[] = [];
-    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 1, "blocked_1", "test", note => notes.push(note), new AbortController().signal);
+    await runHarness(client, loadConfig({}), 1, "blocked_1", "test", note => notes.push(note), new AbortController().signal);
     const calls = mock.state.authHeadersSeen.filter(r => r.pathname.endsWith("/steer"));
     assert.deepEqual(calls.map(c => c.pathname),["/v1/agents/sessions/ses_claude/steer"]);
+    // The turn's stream was cut after its first event, and the rest was read from the session once.
+    assert.equal(mock.state.authHeadersSeen.filter(r => r.pathname === "/v1/agents/sessions/ses_claude/events").length,1);
     assert.ok(notes.includes("Steered agent back to an inline answer"));
     assert.equal(mock.turns.length,1);
   });
@@ -1444,7 +1517,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   it("detects a loop of successful searches on an empty workspace", async () => {
     mock.reset();
     mock.policy.failure = "glob-loop";
-    await runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "search_1", "test", () => {}, new AbortController().signal);
+    await runHarness(client, loadConfig({}), 0, "search_1", "test", () => {}, new AbortController().signal);
     const steers = mock.state.authHeadersSeen.filter(r => r.pathname.endsWith("/steer"));
     assert.deepEqual(steers.map(r => r.pathname), ["/v1/agents/sessions/ses_current/steer"]);
   });
@@ -1452,7 +1525,7 @@ describe("Fork Arena HTTP API, 5x Firecracker Fork Race, SSE, Fallback & Cleanup
   it("cancels only the active managed turn after a lane abort", async () => {
     mock.reset();
     const controller = new AbortController();
-    await assert.rejects(runHarness(loadConfig({B3IQ_API_URL:mockUrl}), 0, "current", "test", note => {
+    await assert.rejects(runHarness(client, loadConfig({}), 0, "current", "test", note => {
       if (note === "Reading challenge") controller.abort();
     },controller.signal));
     assert.ok(mock.state.authHeadersSeen.some(row => row.pathname === "/v1/agents/sessions/ses_current/cancel"));
