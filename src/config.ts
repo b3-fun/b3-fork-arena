@@ -5,8 +5,6 @@ export interface AppConfig {
   host: string;
   dataDir: string;
   dbPath: string;
-  b3iqApiUrl: string;
-  b3iqApiKey: string | null;
   model: string;
   sandboxTemplate: string;
   sandboxVcpu: number;
@@ -17,30 +15,6 @@ export interface AppConfig {
   demoMode: boolean;
   enableCodex: boolean;
   selfSandboxId: string | null;
-}
-
-export function sanitizeApiKey(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) return null;
-  const lower = trimmed.toLowerCase();
-  const isPlaceholder =
-    lower === "in-sandbox" ||
-    lower === "changeme" ||
-    lower === "change-me" ||
-    lower === "change_me" ||
-    lower === "replace-me" ||
-    lower === "replace_me" ||
-    lower === "placeholder" ||
-    lower === "dummy" ||
-    lower === "none" ||
-    lower === "null" ||
-    lower === "undefined" ||
-    lower.startsWith("replace-with-") ||
-    lower.startsWith("replace_with_") ||
-    lower.startsWith("your-") ||
-    lower.startsWith("your_") ||
-    /^<[^>]+>$/.test(trimmed);
-  return isPlaceholder ? null : trimmed;
 }
 
 export const DEFAULT_MODEL = "b3iq/default";
@@ -55,11 +29,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
   const dataDir = path.resolve(env.DATA_DIR?.trim() || "./data");
   const dbPath = path.join(dataDir, "arena.db");
 
-  const rawUrl = env.B3IQ_API_URL?.trim() || env.B3OS_API_URL?.trim() || "http://127.0.0.1:7700";
-  const b3iqApiUrl = rawUrl.replace(/\/+$/, "");
-
-  const b3iqApiKey = sanitizeApiKey(env.B3IQ_API_KEY) ?? sanitizeApiKey(env.B3OS_API_KEY);
-
   const model = env.B3IQ_MODEL?.trim() || env.B3OS_MODEL?.trim() || DEFAULT_MODEL;
   const demoFlag = argv.includes("--demo") || env.DEMO_MODE === "1" || env.DEMO_MODE === "true";
 
@@ -68,8 +37,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     host,
     dataDir,
     dbPath,
-    b3iqApiUrl,
-    b3iqApiKey,
     model,
     sandboxTemplate: env.SANDBOX_TEMPLATE?.trim() || "code-interpreter",
     sandboxVcpu: parsePositiveInt(env.SANDBOX_VCPU, 1),

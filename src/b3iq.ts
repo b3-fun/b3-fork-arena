@@ -1,4 +1,12 @@
-import { DEFAULT_MODEL, nodeModel, sanitizeApiKey } from "./config.ts";
+import {
+  type AgentsAPI,
+  B3IQ,
+  B3IQError as SdkError,
+  type ClientOptions,
+  parseServerTiming as parseTimingHeader,
+  type ServerTiming,
+} from "@b3iq/sdk";
+import { DEFAULT_MODEL, nodeModel } from "./config.ts";
 import type { AppConfig } from "./config.ts";
 import type { ChatMessage } from "./strategies.ts";
 import type { ServerTimingPhase } from "./types.ts";
@@ -12,15 +20,14 @@ export interface B3IQLimitInfo {
 
 export interface B3IQErrorOptions {
   limit?: B3IQLimitInfo | null;
-  retryAfterMs?: number | null;
 }
 
+/** A call the API refused, with the limit a 429 names. The arena reads it to pick a fork mode. */
 export class B3IQError extends Error {
   readonly status: number;
   readonly code: string;
   readonly detail: string;
   readonly limit: B3IQLimitInfo | null;
-  readonly retryAfterMs: number | null;
 
   constructor(status: number, code: string, detail: string, options: B3IQErrorOptions = {}) {
     super(`${code} (HTTP ${status}): ${detail}`);
@@ -29,7 +36,6 @@ export class B3IQError extends Error {
     this.code = code;
     this.detail = detail;
     this.limit = options.limit ?? null;
-    this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }
 
@@ -38,7 +44,6 @@ export interface SandboxInfo {
   status: string;
   forkable?: boolean;
   metadata?: Record<string, string> | null;
-  timing?: Record<string, number>;
 }
 
 export interface CreateSandboxParams {
@@ -90,7 +95,10 @@ export interface ChatCompletionResult {
   model: string;
 }
 
+/** What the arena needs from B3IQ. `DemoB3IQClient` implements it offline; `HttpB3IQClient` with `@b3iq/sdk`. */
 export interface B3IQClient {
+  /** The SDK's agents namespace, which the managed harness lanes call. The offline demo has none. */
+  readonly agents?: AgentsAPI;
   createSandbox(params: CreateSandboxParams, signal?: AbortSignal): Promise<{ sandbox: SandboxInfo; duration_ms: number }>;
   writeFile(sandboxId: string, filePath: string, content: string, signal?: AbortSignal): Promise<void>;
   forkSandbox(
@@ -104,64 +112,19 @@ export interface B3IQClient {
   chatCompletion(params: ChatCompletionParams): Promise<ChatCompletionResult>;
 }
 
-/**
- * Parses an HTTP Server-Timing header (e.g. `pause;dur=0.27, snapshot;dur=14.1, total;dur=38.0`)
- * into ordered numeric phase metrics.
- */
+/** Server-Timing phases in header order, `total` included, as the fork telemetry shows them. */
 export function parseServerTiming(header: string | null): ServerTimingPhase[] {
-  if (!header) return [];
-  const phases: ServerTimingPhase[] = [];
-  for (const rawPart of header.split(",")) {
-    const part = rawPart.trim();
-    if (!part) continue;
-    const segments = part.split(";").map((s) => s.trim());
-    const name = segments[0];
-    if (!name) continue;
-    let dur: number | null = null;
-    for (const seg of segments.slice(1)) {
-      const match = /^dur\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i.exec(seg);
-      if (match) {
-        dur = Number.parseFloat(match[1]);
-        break;
-      }
-    }
-    if (dur !== null && Number.isFinite(dur)) {
-      phases.push({ name, dur_ms: roundMs(dur) });
-    }
-  }
-  return phases;
+  return timingPhases(parseTimingHeader(header));
+}
+
+function timingPhases(timing: ServerTiming): ServerTimingPhase[] {
+  return timing.entries
+    .filter((entry) => entry.name === "total" || entry.name in timing.phases)
+    .map((entry) => ({ name: entry.name, dur_ms: roundMs(entry.dur) }));
 }
 
 function roundMs(value: number): number {
   return Math.round(value * 100) / 100;
-}
-
-export function parseRetryAfterMs(header: string | null, nowMs = Date.now()): number | null {
-  if (!header) return null;
-  const trimmed = header.trim();
-  if (!trimmed) return null;
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    const secs = Number.parseFloat(trimmed);
-    return Number.isFinite(secs) ? Math.max(0, Math.round(secs * 1000)) : null;
-  }
-  const parsedDate = Date.parse(trimmed);
-  if (Number.isFinite(parsedDate)) {
-    return Math.max(0, parsedDate - nowMs);
-  }
-  return null;
-}
-
-export function computeRetryDelayMs(
-  attempt: number,
-  retryAfterMs: number | null,
-  baseDelayMs = 400,
-  maxDelayMs = 5_000,
-): number {
-  if (retryAfterMs !== null && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
-    return Math.min(maxDelayMs, retryAfterMs);
-  }
-  const exp = baseDelayMs * 2 ** Math.max(0, attempt);
-  return Math.min(maxDelayMs, exp);
 }
 
 /**
@@ -202,162 +165,65 @@ export function parseConcurrencySlots(err: unknown): number | null {
   return 1;
 }
 
-function extractOrgSandboxLimit(err: B3IQError): number | null {
-  if (err.limit) {
-    const isSandboxLimit =
-      err.code.includes("concurrency") ||
-      /sandbox|concurrency|vm/i.test(err.limit.id) ||
-      /sandbox|vm/i.test(err.limit.unit);
-    if (isSandboxLimit) return Math.trunc(err.limit.limit);
-  }
-  const m = err.detail.match(/limit of (\d+)/i) ?? err.detail.match(/\d+\s*\/\s*(\d+)\s*sandbox/i);
-  if (m) {
-    const parsed = Number.parseInt(m[1], 10);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
+/** One deadline for a whole call, retries included, joined with the caller's signal. */
+function deadline(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || status === 503;
+/** The limit a 429 names, when its numbers can be read. */
+function limitInfo(limit: Record<string, unknown> | undefined): B3IQLimitInfo | null {
+  if (!limit || !Number.isFinite(limit.limit) || !Number.isFinite(limit.current)) return null;
+  return {
+    id: typeof limit.id === "string" ? limit.id : "",
+    limit: limit.limit as number,
+    unit: typeof limit.unit === "string" ? limit.unit : "",
+    current: limit.current as number,
+  };
 }
 
-async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    signal?.throwIfAborted();
-    return;
+/**
+ * What a failed SDK call throws here: the signal's own reason when the call was aborted, the app's `B3IQError`
+ * when the API refused the call, and the SDK's error as it is when no refusal came (no answer, or one it could not read).
+ */
+function failure(err: unknown, signal?: AbortSignal): unknown {
+  if (signal?.aborted) return signal.reason;
+  if (!(err instanceof SdkError) || !err.status || err.status < 400) return err;
+  return new B3IQError(err.status, err.code, err.detail, { limit: limitInfo(err.limit) });
+}
+
+async function call<T>(request: PromiseLike<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await request;
+  } catch (err) {
+    throw failure(err, signal);
   }
-  signal?.throwIfAborted();
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error("Aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
-export interface HttpB3IQClientOptions {
-  maxRetries?: number;
-  retryBaseDelayMs?: number;
-  maxRetryDelayMs?: number;
-}
+/** How often the SDK sends a call again after the API was busy, and the longest it waits before one retry. */
+const MAX_RETRIES = 3;
+const MAX_RETRY_DELAY_MS = 5_000;
+
+/** A model call ends at the app's own deadline (`INFER_TIMEOUT_MS`), so one attempt may take as long as the route allows. */
+const CHAT_ATTEMPT_TIMEOUT_MS = 600_000;
+
+const MAX_TEST_OUTPUT_BYTES = 262_144;
 
 export class HttpB3IQClient implements B3IQClient {
-  readonly baseUrl: string;
-  readonly apiKey: string | null;
-  readonly inferTimeoutMs: number;
-  readonly maxRetries: number;
-  readonly retryBaseDelayMs: number;
-  readonly maxRetryDelayMs: number;
+  readonly #b3iq: B3IQ;
+  readonly #inferTimeoutMs: number;
 
-  constructor(
-    config: Pick<AppConfig, "b3iqApiUrl" | "b3iqApiKey" | "inferTimeoutMs">,
-    options: HttpB3IQClientOptions = {},
-  ) {
-    this.baseUrl = config.b3iqApiUrl.replace(/\/+$/, "");
-    this.apiKey = sanitizeApiKey(config.b3iqApiKey);
-    this.inferTimeoutMs = config.inferTimeoutMs;
-    this.maxRetries = Math.max(0, Math.trunc(options.maxRetries ?? 3));
-    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 400);
-    this.maxRetryDelayMs = Math.max(0, options.maxRetryDelayMs ?? 5_000);
+  /**
+   * With no options the SDK finds its own way: the node's in-sandbox API when this runs as a deployed service
+   * (no key; the service's `uses:` grant decides what it may call), else https://api.b3iq.org with `B3IQ_API_KEY`.
+   */
+  constructor(config: Pick<AppConfig, "inferTimeoutMs">, options: ClientOptions = {}) {
+    this.#b3iq = new B3IQ({ maxRetries: MAX_RETRIES, maxRetryDelayMs: MAX_RETRY_DELAY_MS, ...options });
+    this.#inferTimeoutMs = config.inferTimeoutMs;
   }
 
-  #headers(extra: Record<string, string> = {}, includeInSandboxBearer = false): Record<string, string> {
-    const headers: Record<string, string> = { ...extra };
-    if (this.apiKey) {
-      headers.authorization = `Bearer ${this.apiKey}`;
-    } else if (includeInSandboxBearer) {
-      headers.authorization = "Bearer in-sandbox";
-    }
-    return headers;
-  }
-
-  #combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    return signal ? AbortSignal.any([signal, timeout]) : timeout;
-  }
-
-  async #parseError(res: Response, requireCode = false): Promise<B3IQError> {
-    const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
-    const text = await res.text().catch(() => "");
-    let code = `http_${res.status}`;
-    let detail = res.statusText || "request failed";
-    let limit: B3IQLimitInfo | null = null;
-    try {
-      const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-      const errObj =
-        parsed.error && typeof parsed.error === "object"
-          ? (parsed.error as Record<string, unknown>)
-          : parsed;
-      if (typeof errObj.code === "string" && errObj.code) code = errObj.code;
-      else if (typeof parsed.code === "string" && parsed.code) code = parsed.code;
-      else if (!requireCode && typeof errObj.type === "string" && errObj.type) code = errObj.type;
-      if (typeof errObj.detail === "string" && errObj.detail) detail = errObj.detail;
-      else if (typeof errObj.message === "string" && errObj.message) detail = errObj.message;
-
-      const rawLimit =
-        errObj.limit && typeof errObj.limit === "object"
-          ? (errObj.limit as Record<string, unknown>)
-          : parsed.limit && typeof parsed.limit === "object"
-            ? (parsed.limit as Record<string, unknown>)
-            : null;
-      if (
-        rawLimit &&
-        typeof rawLimit.limit === "number" &&
-        Number.isFinite(rawLimit.limit) &&
-        typeof rawLimit.current === "number" &&
-        Number.isFinite(rawLimit.current)
-      ) {
-        limit = {
-          id: typeof rawLimit.id === "string" ? rawLimit.id : "",
-          limit: rawLimit.limit,
-          unit: typeof rawLimit.unit === "string" ? rawLimit.unit : "",
-          current: rawLimit.current,
-        };
-      }
-    } catch {
-      if (text.trim()) detail = text.trim().slice(0, 300);
-    }
-    return new B3IQError(res.status, code, detail, { limit, retryAfterMs });
-  }
-
-  async #fetchWithRetry(
-    makeRequest: () => Promise<Response>,
-    options: {
-      signal?: AbortSignal;
-      allow404?: boolean;
-      shouldRetryError?: (err: B3IQError) => boolean;
-    } = {},
-  ): Promise<Response> {
-    for (let attempt = 0; ; attempt += 1) {
-      const res = await makeRequest();
-      if (res.ok || (options.allow404 && res.status === 404)) {
-        return res;
-      }
-
-      const err = await this.#parseError(res);
-      const canRetry =
-        attempt < this.maxRetries &&
-        isRetryableStatus(err.status) &&
-        (!options.shouldRetryError || options.shouldRetryError(err));
-
-      if (!canRetry) {
-        throw err;
-      }
-
-      const delayMs = computeRetryDelayMs(
-        attempt,
-        err.retryAfterMs,
-        this.retryBaseDelayMs,
-        this.maxRetryDelayMs,
-      );
-      await sleepAbortable(delayMs, options.signal);
-    }
+  get agents(): AgentsAPI {
+    return this.#b3iq.agents;
   }
 
   async createSandbox(
@@ -365,46 +231,21 @@ export class HttpB3IQClient implements B3IQClient {
     signal?: AbortSignal,
   ): Promise<{ sandbox: SandboxInfo; duration_ms: number }> {
     const started = performance.now();
-    const body = JSON.stringify({
-      template: params.template,
-      vcpu: params.vcpu,
-      memory_mib: params.memory_mib,
-      timeout_s: params.timeout_s,
-      on_idle: "stop",
-      egress: params.egress,
-      ...(params.forkable !== undefined ? { forkable: params.forkable } : {}),
-      ...(params.metadata ? { metadata: params.metadata } : {}),
-    });
-
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/sandboxes`, {
-          method: "POST",
-          headers: this.#headers({ "content-type": "application/json" }),
-          body,
-          signal: this.#combineSignals(60_000, signal),
-        }),
-      { signal },
+    const sandbox = await call(
+      this.#b3iq.sandboxes.createSandbox({ ...params, on_idle: "stop" }, { signal, timeoutMs: 60_000 }),
+      signal,
     );
-
-    const sandbox = (await res.json()) as SandboxInfo;
-    const duration_ms = roundMs(performance.now() - started);
-    return { sandbox, duration_ms };
+    return { sandbox, duration_ms: roundMs(performance.now() - started) };
   }
 
   async writeFile(sandboxId: string, filePath: string, content: string, signal?: AbortSignal): Promise<void> {
-    const qs = new URLSearchParams({ path: filePath, mkdir: "1" });
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?${qs}`, {
-          method: "PUT",
-          headers: this.#headers({ "content-type": "application/octet-stream" }),
-          body: content,
-          signal: this.#combineSignals(30_000, signal),
-        }),
-      { signal },
+    await call(
+      this.#b3iq.sandboxes.writeFile(sandboxId, { path: filePath, mkdir: true }, content, {
+        signal,
+        timeoutMs: 30_000,
+      }),
+      signal,
     );
-    await res.text().catch(() => "");
   }
 
   async forkSandbox(
@@ -414,272 +255,126 @@ export class HttpB3IQClient implements B3IQClient {
     signal?: AbortSignal,
   ): Promise<ForkSandboxResult> {
     const started = performance.now();
-    const bodyText = JSON.stringify({
-      count,
-      ...(metadata ? { metadata } : {}),
-    });
-
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/fork`, {
-          method: "POST",
-          headers: this.#headers({ "content-type": "application/json" }),
-          body: bodyText,
-          signal: this.#combineSignals(30_000, signal),
-        }),
-      {
-        signal,
-        shouldRetryError: (err) => {
-          if (err.status !== 429) return true;
-          // If batch fork asks for more sandboxes than the org's total limit (including base VM),
-          // fail fast so the arena switches directly to rolling waves or sequential reuse.
-          if (count > 1) {
-            const cap = extractOrgSandboxLimit(err);
-            if (cap !== null && cap < count + 1) {
-              return false;
-            }
-          }
-          return true;
-        },
-      },
+    const { data: forks, response } = await call(
+      this.#b3iq.sandboxes
+        .forkSandbox(
+          sandboxId,
+          { count, metadata },
+          // A batch the org's sandbox limit cannot hold is refused however often it is asked. It is asked once,
+          // so the arena can switch to fork waves or one shared VM at once.
+          { signal, timeoutMs: 30_000, ...(count > 1 ? { maxRetries: 0 } : {}) },
+        )
+        .withResponse(),
+      signal,
     );
-
-    const serverTiming = parseServerTiming(res.headers.get("server-timing"));
-    const body = (await res.json()) as
-      | { data?: SandboxInfo[]; sandboxes?: SandboxInfo[] }
-      | SandboxInfo[];
-    const duration_ms = roundMs(performance.now() - started);
-
-    const sandboxes = Array.isArray(body)
-      ? body
-      : Array.isArray(body.data)
-        ? body.data
-        : Array.isArray(body.sandboxes)
-          ? body.sandboxes
-          : [];
-
-    if (sandboxes.length !== count) {
+    if (forks.data.length !== count) {
       throw new B3IQError(
         502,
         "invalid_fork_response",
-        `Expected ${count} forked sandboxes, received ${sandboxes.length}`,
+        `Expected ${count} forked sandboxes, received ${forks.data.length}`,
       );
     }
-
     return {
-      sandboxes,
-      server_timing: serverTiming,
-      duration_ms,
+      sandboxes: forks.data,
+      server_timing: timingPhases(response.timing),
+      duration_ms: roundMs(performance.now() - started),
     };
   }
 
   async execCommand(sandboxId: string, cmd: string[], options: ExecCommandOptions): Promise<ExecCommandResult> {
     const started = performance.now();
-    const body = JSON.stringify({
-      cmd,
-      cwd: options.cwd,
-      timeout_ms: options.timeoutMs,
-    });
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec?stream=true`, {
-          method: "POST",
-          headers: this.#headers({
-            "content-type": "application/json",
-            accept: "text/event-stream, application/json",
-          }),
-          body,
-          signal: this.#combineSignals(options.timeoutMs + 10_000, options.signal),
-        }),
-      { signal: options.signal },
+    const signal = deadline(options.timeoutMs + 10_000, options.signal);
+    const events = this.#b3iq.sandboxes.exec(
+      sandboxId,
+      { cmd, cwd: options.cwd, timeout_ms: options.timeoutMs },
+      { stream: true, signal },
     );
-
-    const contentType = res.headers.get("content-type") ?? "";
-    if (contentType.includes("text/event-stream") && res.body) {
-      return await this.#consumeExecStream(res.body, started, options);
-    }
-
-    const payload = (await res.json()) as Partial<ExecCommandResult>;
-    const stdout = payload.stdout ?? "";
-    const stderr = payload.stderr ?? "";
-    if (stdout) options.onStdout?.(stdout);
-    if (stderr) options.onStderr?.(stderr);
-    return {
-      exit_code: payload.exit_code ?? null,
-      signal: payload.signal ?? null,
-      timed_out: Boolean(payload.timed_out),
-      stdout,
-      stderr,
-      duration_ms:
-        typeof payload.duration_ms === "number"
-          ? roundMs(payload.duration_ms)
-          : roundMs(performance.now() - started),
+    const result: ExecCommandResult = {
+      exit_code: null,
+      signal: null,
+      timed_out: false,
+      stdout: "",
+      stderr: "",
+      duration_ms: 0,
     };
-  }
-
-  async #consumeExecStream(
-    body: ReadableStream<Uint8Array>,
-    started: number,
-    options: ExecCommandOptions,
-  ): Promise<ExecCommandResult> {
-    const reader = body.getReader();
-    const decoder = new TextDecoder();
-    let bytes = 0;
-    let buffer = "";
-    let stdout = "";
-    let stderr = "";
-    let exitCode: number | null = null;
-    let exitSignal: string | null = null;
-    let timedOut = false;
     let durationMs: number | null = null;
-
-    const handleBlock = (rawBlock: string): void => {
-      const lines = rawBlock.split(/\r?\n/);
-      let eventType = "";
-      const dataLines: string[] = [];
-      for (const line of lines) {
-        if (line.startsWith("event:")) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      }
-      if (dataLines.length === 0) return;
-      const rawJson = dataLines.join("\n");
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const kind = typeof parsed.type === "string" ? parsed.type : eventType;
-      if (kind === "exec.stdout") {
-        const chunk = typeof parsed.data === "string" ? parsed.data : "";
-        if (chunk) {
-          stdout += chunk;
-          options.onStdout?.(chunk);
-        }
-      } else if (kind === "exec.stderr") {
-        const chunk = typeof parsed.data === "string" ? parsed.data : "";
-        if (chunk) {
-          stderr += chunk;
-          options.onStderr?.(chunk);
-        }
-      } else if (kind === "exec.exit") {
-        if (typeof parsed.exit_code === "number" || parsed.exit_code === null) {
-          exitCode = parsed.exit_code as number | null;
-        }
-        if (typeof parsed.signal === "string" || parsed.signal === null) {
-          exitSignal = parsed.signal as string | null;
-        }
-        timedOut = Boolean(parsed.timed_out);
-        if (typeof parsed.duration_ms === "number") {
-          durationMs = roundMs(parsed.duration_ms);
+    let bytes = 0;
+    const read = async (): Promise<void> => {
+      for await (const event of events) {
+        if (event.type === "exec.stdout" || event.type === "exec.stderr") {
+          const chunk = event.data ?? "";
+          if (!chunk) continue;
+          bytes += Buffer.byteLength(chunk);
+          if (bytes > MAX_TEST_OUTPUT_BYTES) throw new Error("Test output exceeded 256 KiB");
+          if (event.type === "exec.stdout") {
+            result.stdout += chunk;
+            options.onStdout?.(chunk);
+          } else {
+            result.stderr += chunk;
+            options.onStderr?.(chunk);
+          }
+        } else if (event.type === "exec.exit") {
+          result.exit_code = event.exit_code ?? null;
+          result.signal = event.signal ?? null;
+          result.timed_out = Boolean(event.timed_out);
+          if (typeof event.duration_ms === "number") durationMs = roundMs(event.duration_ms);
         }
       }
     };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > 262144) {
-          await reader.cancel().catch(() => {});
-          throw new Error("Test output exceeded 256 KiB");
-        }
-        buffer += decoder.decode(value, { stream: true });
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary !== -1) {
-          const block = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          handleBlock(block);
-          boundary = buffer.indexOf("\n\n");
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) handleBlock(buffer);
-    } finally {
-      reader.releaseLock();
-    }
-
-    return {
-      exit_code: exitCode,
-      signal: exitSignal,
-      timed_out: timedOut,
-      stdout,
-      stderr,
-      duration_ms: durationMs ?? roundMs(performance.now() - started),
-    };
+    await call(read(), signal);
+    result.duration_ms = durationMs ?? roundMs(performance.now() - started);
+    return result;
   }
 
   async deleteSandbox(sandboxId: string): Promise<void> {
-    const res = await this.#fetchWithRetry(
-      () =>
-        fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
-          method: "DELETE",
-          headers: this.#headers(),
-          signal: AbortSignal.timeout(15_000),
-        }),
-      { allow404: true },
-    );
-    await res.text().catch(() => "");
+    try {
+      await call(this.#b3iq.sandboxes.deleteSandbox(sandboxId, { timeoutMs: 15_000 }));
+    } catch (err) {
+      if (!(err instanceof B3IQError && err.status === 404)) throw err;
+    }
   }
 
   async chatCompletion(params: ChatCompletionParams): Promise<ChatCompletionResult> {
     const started = performance.now();
-    const signal = this.#combineSignals(this.inferTimeoutMs, params.signal);
+    const signal = deadline(this.#inferTimeoutMs, params.signal);
+    const ask = (model: string) =>
+      this.#b3iq.infer
+        .createChatCompletion(
+          {
+            model,
+            messages: params.messages,
+            temperature: params.temperature,
+            max_tokens: params.max_tokens ?? 2048,
+          },
+          { signal, timeoutMs: CHAT_ATTEMPT_TIMEOUT_MS },
+        )
+        .withResponse();
+
     let requested = params.model;
-    const send = () => fetch(`${this.baseUrl}/v1/infer/chat/completions`, {
-      method: "POST",
-      headers: this.#headers({ "content-type": "application/json" }, true),
-      body: JSON.stringify({
-        model: requested,
-        messages: params.messages,
-        temperature: params.temperature,
-        max_tokens: params.max_tokens ?? 2048,
-      }),
-      signal,
-    });
-
-    let res = await this.#fetchWithRetry(send, { signal, allow404: requested === DEFAULT_MODEL });
-    if (res.status === 404) {
-      // Retry only a rejected default alias. Never replay an accepted generation.
-      const error = await this.#parseError(res, true);
-      if (error.code !== "model_not_available") throw error;
-      signal.throwIfAborted();
+    let answer: Awaited<ReturnType<typeof ask>>;
+    try {
+      answer = await ask(requested);
+    } catch (err) {
+      // A node that predates the `b3iq/default` name knows the default model only by its old one. Only that
+      // refusal is asked again, once: an accepted generation is never sent twice.
+      const oldNode = requested === DEFAULT_MODEL && SdkError.is(err, "model_not_available") && err.status === 404;
+      if (!oldNode || signal.aborted) throw failure(err, signal);
       requested = nodeModel(requested);
-      res = await send();
-      if (!res.ok) throw await this.#parseError(res);
+      answer = await call(ask(requested), signal);
     }
 
-    const data = (await res.json()) as {
-      model?: string;
-      choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const duration_ms = roundMs(performance.now() - started);
-
-    const rawContent = data.choices?.[0]?.message?.content;
-    let content = "";
-    if (typeof rawContent === "string") {
-      content = rawContent;
-    } else if (Array.isArray(rawContent)) {
-      content = rawContent
-        .map((part) => (typeof part.text === "string" ? part.text : ""))
-        .join("");
-    }
-
+    const { data, response } = answer;
+    const content = data.choices[0]?.message.content ?? "";
     if (!content.trim()) {
       throw new B3IQError(502, "empty_completion", "Inference endpoint returned an empty message content");
     }
 
     return {
       content,
-      duration_ms,
-      prompt_tokens: typeof data.usage?.prompt_tokens === "number" ? data.usage.prompt_tokens : null,
-      completion_tokens: typeof data.usage?.completion_tokens === "number" ? data.usage.completion_tokens : null,
-      model: res.headers.get("x-b3os-model") || data.model || requested,
+      duration_ms: roundMs(performance.now() - started),
+      prompt_tokens: data.usage?.prompt_tokens ?? null,
+      completion_tokens: data.usage?.completion_tokens ?? null,
+      model: response.headers.get("x-b3os-model") || data.model || requested,
     };
   }
 }
